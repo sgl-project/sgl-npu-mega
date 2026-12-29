@@ -8,21 +8,23 @@ def register():
 
     Only provider paths are registered here; model imports and device resource
     allocation are deferred until the host looks up the architecture. Profile
-    following and the arg-time config gate are installed here without loading
-    the model. The accepted NextN binding installs its draft dispatch when the
-    host creates the draft graph backend.
+    following, the arg-time config gate and opt-in ASD hooks are installed
+    here without loading the model. The accepted NextN binding installs its
+    draft dispatch when the host creates the draft graph backend.
     """
     from sglang.kernels.plugin_kernels.npu.spec import register as register_spec
 
     from sgl_npu_mega.integration.arg_gate import install_arg_gate
     from sgl_npu_mega.integration.profile_follow import install_profile_follow
     from sgl_npu_mega.integration.supported_models import SUPPORTED_MODELS
+    from sgl_npu_mega.speculative.asd import install_asd
 
     for architecture, provider in SUPPORTED_MODELS.items():
         register_spec(architecture=architecture, path=provider.spec_path)
 
     install_profile_follow()
     install_arg_gate()
+    install_asd()
 
 
 __all__ = ["ensure_operator_home", "register"]

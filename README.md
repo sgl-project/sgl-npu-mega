@@ -5,8 +5,8 @@ The plugin uses BladeRT to capture and replay graphs for small-batch target
 decode, speculative verification and NextN draft decode.
 
 Start SGLang with `--enable-npu-megakernel` to enable the plugin. SGLang
-handles prefill, draft extend, sampling and token acceptance. If a batch has
-no matching MegaKernel graph, SGLang uses its native execution path.
+handles prefill, draft extend, sampling and token acceptance by default. If a
+batch has no matching MegaKernel graph, SGLang uses its native execution path.
 
 ## Supported models
 
@@ -113,6 +113,20 @@ Or use the launch helper (`mega_spec_fused_draft` is the default mode; pass
 MODEL=/path/to/GLM-5.3-W4A8 bash scripts/launch.sh mega_spec_fused_draft
 ```
 
+### Optional approximate speculative decoding (ASD)
+
+For greedy NPU requests with a single draft chain, ASD can accept a draft
+token that differs from the target argmax within [configured limits](docs/envs_list.md#approximate-speculative-decoding-asd).
+**Generated output may change.** Target and draft execution stay the same.
+SGLang still handles random sampling and constrained requests.
+
+ASD is off by default. Run `export SGLANG_NPU_ENABLE_ASD=1` before either
+launch command above. Restart the server after changing this setting.
+Check for `ASD provider=plugin` at startup and `ASD dispatch=single`,
+`ASD dispatch=batched` or `ASD dispatch=mixed` on first use. If SGLang
+provides its own ASD implementation, the plugin logs `ASD provider=sglang`
+and skips its [acceptance hooks](docs/architecture.md#asd-acceptance-hooks).
+
 ## Testing
 
 ```bash
@@ -132,6 +146,7 @@ MODEL=/path/to/GLM-5.3-W4A8 python3 -m pytest tests/e2e/test_glm53_server.py -v
 sgl-npu-mega/
 ├── sgl_npu_mega/
 │   ├── integration/          # binding, graph_backend, draft, policy, routing, arg_gate, pd_decode, tensor_bind, supported_models, env
+│   ├── speculative/asd/      # Acceptance hooks, per-request budgets and Triton kernels
 │   ├── models/glm52/         # GLM-5.3/5.2 target & NextN: spec, build, adapter, sglang_bridge, model/layers, MTP graph & runtime
 │   ├── layers/               # communicator, layernorm, linear, moe, quant_linear
 │   ├── operators/

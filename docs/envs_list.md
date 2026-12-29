@@ -18,6 +18,21 @@ Runtime and build environment variables read or enforced by `sgl-npu-mega`.
 | `MK_PROFILE_DIR` | `<operator_home>/tools/profile` | `integration/graph_registry.py` | Directory for legacy `dag_nodes_*.txt` dumps. |
 | `MK_FUSED_DRAFT`, `SGLANG_ASCEND_DRAFT_MODE` | Unset (retired) | `integration/policy.py` | Retired switches; setting either raises `ValueError` directing callers to `SGLANG_NPU_FUSE_DRAFT_DECODE`. |
 
+### Approximate speculative decoding (ASD)
+
+| Variable | Default | Reader | Description |
+| --- | --- | --- | --- |
+| `SGLANG_NPU_ENABLE_ASD` | `0` | `speculative/asd/hooks.py` | Enable approximate acceptance for greedy NPU draft chains. |
+| `SGLANG_NPU_ASD_RISK_BUDGET` | `8.0` | `speculative/asd/runtime.py` | Maximum cumulative logit gap per request, summed over accepted mismatches. |
+| `SGLANG_NPU_ASD_MAX_REGRET_PER_VALUE` | `0.25` | `speculative/asd/runtime.py` | Maximum logit gap divided by the number of remaining draft positions, including the current position. |
+| `SGLANG_NPU_ASD_MAX_RELAXED_TOKENS_PER_BLOCK` | `2` | `speculative/asd/runtime.py` | Maximum number of accepted mismatches per verification round. |
+
+The logit gap is the target's highest logit minus the draft candidate's
+logit. The first two limits must be finite nonnegative FP32 values and the
+last must be a nonnegative integer. Setting any limit to zero keeps SGLang's
+normal verification. Restart the server after changing these settings.
+See [ASD acceptance hooks](architecture.md#asd-acceptance-hooks) for eligibility.
+
 ## 2. Host and BladeRT contract
 
 | Variable | Default | Reader | Description |
