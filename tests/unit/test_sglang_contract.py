@@ -134,8 +134,11 @@ class PluginSurfaceTests(unittest.TestCase):
             patch.dict(sys.modules, {"sglang.kernels.plugin_kernels.npu.spec": NS(register=registry)}),
             patch("sgl_npu_mega.integration.arg_gate.install_arg_gate"),
             patch("sgl_npu_mega.integration.profile_follow.install_profile_follow"),
+            patch("sgl_npu_mega.speculative.asd.install_asd") as install_asd,
         ):
             register()
+            self.assertEqual(registry.call_count, len(SUPPORTED_MODELS))
+        install_asd.assert_called_once_with()
         self.assertEqual(
             {c.kwargs["architecture"]: c.kwargs["path"] for c in registry.call_args_list},
             {

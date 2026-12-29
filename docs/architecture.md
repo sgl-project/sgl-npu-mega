@@ -18,15 +18,31 @@ Dependencies are strictly one-way (`sglang` → `sgl_npu_mega` → `bladert`). I
 
 `register()` keeps model modules and NPU device initialization deferred (importing
 only `sglang.kernels.plugin_kernels.npu.spec` and lightweight hooks) and performs
-three actions:
+four actions:
 
 1. Registers lazy spec paths via `sglang.kernels.plugin_kernels.npu.spec.register`:
    - `GlmMoeDsaForCausalLM` → `sgl_npu_mega.models.glm52.spec:TARGET`
    - `GlmMoeDsaForCausalLMNextN` → `sgl_npu_mega.models.glm52.spec:NEXTN`
 2. Installs `integration.profile_follow.install_profile_follow()` so SGLang's `/start_profile` / `/stop_profile` automatically opens BladeRT profiling windows and flushes in-memory graph metadata (`integration.graph_registry`).
 3. Installs `integration.arg_gate.install_arg_gate()` to warn on unsupported server configurations during argument resolution without raising.
+4. Calls `speculative.asd.install_asd()` to register optional [ASD acceptance hooks](#asd-acceptance-hooks).
 
 At model initialization (`init_attention_backends`), the host calls `spec.prepare_*` → `integration.binding.open_role(...)`, which checks common deployment gates (`decode.backend == "full"`, `serving_config_failures`, physical request slots, overlap plan stream disabled, memory saver disabled) and model-specific KV/layout checks (`sglang_bridge.accept`). Expected unsupported configurations return SGLang's `Decline`, leaving the host on its native NPU graph path.
+
+### ASD acceptance hooks
+
+When `SGLANG_NPU_ENABLE_ASD=1` and SGLang has no built-in ASD, the
+[plugin hooks](../sgl_npu_mega/speculative/asd/hooks.py) apply approximate
+acceptance to eligible greedy NPU chains. Branching trees, rejection sampling,
+pipeline parallelism, simulated acceptance, watermarking and sharded logits
+keep SGLang's verifier.
+
+In a mixed batch, SGLang samples once and the plugin replaces only eligible
+rows. Random sampling, grammar constraints, custom logit processing, logprobs
+and sampling masks retain the host results. The plugin tracks the
+[risk budget](envs_list.md#approximate-speculative-decoding-asd) per request.
+It commits spending when SGLang appends output. Retraction discards pending
+charges and preserves spending on tokens already emitted.
 
 ## 3. Mixed-graph backend (`MegaGraphBackend`)
 
