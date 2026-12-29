@@ -35,13 +35,16 @@ def setUpModule():
         torch.npu.set_device(int(os.getenv("DEVICE_ID", "0")))
 
 
-def _inputs(chains):
-    """Construct logits with known logit gaps and nonidentity verify row indices."""
+def _inputs(chains, *, permuted=True):
+    """Exercise arbitrary ASD slots or the contiguous chain required by the host."""
     width, vocab = 4, 16
+    # The sgl_kernel_npu Triton verifier reads target[b, j] in chain order.
+    # Keep shuffled slots for the standalone ASD kernel tests.
+    order = (2, 0, 3, 1) if permuted else range(width)
     logits = torch.full((len(chains) * width, vocab), -8.0)
     indices, candidates = [], []
     for row, (tokens, gaps) in enumerate(chains):
-        mapping = [row * width + i for i in (2, 0, 3, 1)]
+        mapping = [row * width + i for i in order]
         indices.append(mapping)
         candidates.append([0, *tokens])
         for i, (token, gap) in enumerate(zip(tokens, gaps)):
@@ -195,7 +198,7 @@ class TestASDHost(unittest.TestCase):
         from sglang.srt.speculative import eagle_utils
 
         verify, candidates, _, logits = _inputs(
-            [([1, 5, 3], [0.0, 0.25, 0.0])] * len(reqs)
+            [([1, 5, 3], [0.0, 0.25, 0.0])] * len(reqs), permuted=False
         )
         verify.tree_topk = 1
         verify.draft_token_num = verify.max_tree_depth = 4
@@ -255,7 +258,7 @@ class TestASDHost(unittest.TestCase):
 
         for batch_size in (1, 3):
             verify, candidates, targets, logits = _inputs(
-                [([1, 5, 3], [0.0, 0.0, 0.0])] * batch_size
+                [([1, 5, 3], [0.0, 0.0, 0.0])] * batch_size, permuted=False
             )
             reqs = [_req() for _ in range(batch_size)]
             predict, lengths, indices = accept_asd_chain(
