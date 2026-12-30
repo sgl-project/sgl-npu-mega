@@ -16,11 +16,22 @@ from bladert.graph.capture import layer_scope
 from sgl_npu_mega.models.glm52.model_args import ModelArgsGLM5, ForwardBatchInfo
 from sgl_npu_mega.parallel import ExpertPartition
 from sgl_npu_mega.models.glm52.glm5_2_attention import Glm52Attention
-from sgl_npu_mega.layers.layernorm import RMSNorm
+from sgl_npu_mega.layers.layernorm import (
+    RMSNorm,
+    rms_norm_dynamic_mx_quant_rows_supported,
+)
 from sgl_npu_mega.layers.linear import Linear
 from sgl_npu_mega.layers.quant_linear import MXFP8Linear
 from sgl_npu_mega.layers.moe import MoeGating
 from sgl_npu_mega.layers.communicator import AllReduce
+from sgl_npu_mega.operators.ascendc.moe_init_routing import (
+    SHARE_ROWS_MAX_ROUTES,
+    try_direct_route,
+)
+
+# SwigluMxQuant's contract covers the BS8 (48-row) and BS16+MTP5 (96-row)
+# verify captures; the GLM-5.2 projection contracts cover up to 128 rows.
+_SWIGLU_MX_QUANT_MAX_ROWS = 128
 
 # ============================================================================
 
@@ -112,11 +123,26 @@ class Glm52DenseMLP(nn.Module):
         # Column parallel: each device produces [M, intermediate_size/tp]
         gate_up = self.gate_up_proj(x_fp8, x_scale)
 
-        # SwiGLU halves: [M, ffn_size/tp]
-        swiglu = torch_npu.npu_swiglu(gate_up)
-        h_fp8, h_scale = torch_npu.npu_dynamic_mx_quant(
-            swiglu, dst_type=torch_npu.float8_e4m3fn
-        )
+        # SwiGLU halves: [M, ffn_size/tp]. Fuse SwiGLU + MX quant when the
+        # capture releases intermediate storage, mirroring the shared expert.
+        # SwigluMxQuant's tile contract requires dimNTail == 256, i.e. the
+        # gate_up width (2 * column) is a multiple of 512; otherwise fall back.
+        capture = current_capture()
+        if (
+            capture is not None
+            and capture._release_intermediate_storage
+            and gate_up.ndim == 2
+            and 0 < gate_up.shape[0] <= _SWIGLU_MX_QUANT_MAX_ROWS
+            and gate_up.shape[1] % 512 == 0
+        ):
+            h_fp8, h_scale = torch_npu.npu_swiglu_mx_quant(
+                gate_up, activate_left=True, dst_type=torch.float8_e4m3fn,
+            )
+        else:
+            swiglu = torch_npu.npu_swiglu(gate_up)
+            h_fp8, h_scale = torch_npu.npu_dynamic_mx_quant(
+                swiglu, dst_type=torch_npu.float8_e4m3fn
+            )
         # Row parallel: partial [M, hidden_size], then allreduce
         out = self.down_proj(h_fp8, h_scale)
         if self.tp_size > 1:
@@ -147,6 +173,8 @@ class Glm52MoESharedExpert(nn.Module):
 
     def forward(self, hidden_states: Tensor) -> Tensor:
         """Run the quantized shared-expert SwiGLU MLP."""
+        # Keep the default OCP scale (scale_alg=0). Direct routing quantizes
+        # the same input with scale_alg=1, so its result is not reused here.
         quantized, x_scale = torch_npu.npu_dynamic_mx_quant(
             hidden_states, dst_type=torch_npu.float8_e4m3fn
         )
@@ -156,8 +184,8 @@ class Glm52MoESharedExpert(nn.Module):
             capture is not None
             and capture._release_intermediate_storage
             and gate_up.ndim == 2
-            and 0 < gate_up.shape[0] <= 64
-            and gate_up.shape[1] in (512, 1024, 2048, 3072, 4096)
+            and 0 < gate_up.shape[0] <= _SWIGLU_MX_QUANT_MAX_ROWS
+            and gate_up.shape[1] % 512 == 0
         ):
             down_input, swiglu_scale = torch_npu.npu_swiglu_mx_quant(
                 gate_up, activate_left=True, dst_type=torch.float8_e4m3fn,
@@ -352,10 +380,13 @@ class Glm52MoE(nn.Module):
         routing = None
         capture = current_capture()
         if capture is not None:
-            from sgl_npu_mega.operators.ascendc.moe_init_routing import try_direct_route
-
             routing = try_direct_route(
-                hidden_states, expert_idx_out, self.experts.num_experts, capture
+                hidden_states,
+                expert_idx_out,
+                self.experts.num_experts,
+                capture,
+                share_rows=True,
+                max_routes=SHARE_ROWS_MAX_ROUTES,
             )
 
         shared_output = self.shared_experts(hidden_states)
@@ -440,22 +471,46 @@ class Glm52DecoderLayer(nn.Module):
                 and getattr(capture, "_release_intermediate_storage", False)
             )
             reuse_topk = bool(force_reuse_topk) or self.self_attn.indexer is None
+            mla_layout = (
+                forward_batch_info.packed_rope_split_half
+                or forward_batch_info.kv_pool is not None
+            )
             fuse_input_norm_quant = (
                 release_intermediates
-                and residual is not None
                 and reuse_topk
                 and not self.input_layernorm.with_bias
-                and not forward_batch_info.packed_rope_split_half
-                and forward_batch_info.kv_pool is not None
+                and mla_layout
             )
-            if fuse_input_norm_quant:
-                attn_quant, residual, attn_scale, _ = torch_npu.npu_add_rms_norm_dynamic_mx_quant(
-                    hidden_state,
-                    residual,
-                    self.input_layernorm.weight,
-                    epsilon=self.input_layernorm.variance_epsilon,
-                    dst_type=torch.float8_e4m3fn,
+            fused_with_residual = fuse_input_norm_quant and residual is not None
+            # The standalone fused RMSNorm op needs a row count that splits
+            # evenly across the device's vector cores; unsupported rows fall back.
+            fused_standalone = (
+                fuse_input_norm_quant
+                and residual is None
+                and hidden_state.ndim == 2
+                and rms_norm_dynamic_mx_quant_rows_supported(
+                    hidden_state.shape[0], hidden_state.device
                 )
+            )
+            if fused_with_residual or fused_standalone:
+                if fused_with_residual:
+                    attn_quant, residual, attn_scale, _ = (
+                        torch_npu.npu_add_rms_norm_dynamic_mx_quant(
+                            hidden_state,
+                            residual,
+                            self.input_layernorm.weight,
+                            epsilon=self.input_layernorm.variance_epsilon,
+                            dst_type=torch.float8_e4m3fn,
+                        )
+                    )
+                else:
+                    attn_quant, attn_scale, _ = torch_npu.npu_rms_norm_dynamic_mx_quant(
+                        hidden_state,
+                        self.input_layernorm.weight,
+                        epsilon=self.input_layernorm.variance_epsilon,
+                        dst_type=torch.float8_e4m3fn,
+                    )
+                    residual = hidden_state
                 attn_scale = attn_scale.view(torch.float8_e8m0fnu)
                 hidden_state, topk_indices = self.self_attn(
                     forward_batch_info,

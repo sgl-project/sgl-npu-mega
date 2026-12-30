@@ -5,7 +5,6 @@ import os
 from typing import Callable, ContextManager, Protocol
 
 from sglang.kernels.plugin_kernels.npu.spec import Decline
-from sglang.srt.environ import envs
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
 )
@@ -19,7 +18,7 @@ from .pd_decode import install_handoff_hook
 from .policy import (
     ModelConstraints,
     draft_mode,
-    is_plain_greedy,
+    sampling_supported,
     mk_draft_enabled,
     serving_config_failures,
     window_fits,
@@ -52,7 +51,7 @@ def replicated_target_decline(
     is true on all of them, so no vote is needed to agree. Two invariants
     keep that skip deadlock-free, and both must hold on every rank:
 
-    * every input here (forward mode, batch size, greedy, window_fits) is
+    * every input here (forward mode, batch size, sampling, window_fits) is
       replicated, so all ranks compute the same verdict;
     * a True verdict implies target_route keeps local == HOST, because each
       True branch below also fails one condition of the GENERIC route.
@@ -62,7 +61,7 @@ def replicated_target_decline(
         return True
     if batch.batch_size < 1:
         return True
-    if not capture and not is_plain_greedy(batch):
+    if not capture and not sampling_supported(batch):
         return True
     return not window_fits(batch, rows // batch.batch_size, max_window=max_window)
 
@@ -307,7 +306,7 @@ class Binding:
         if (
             generic_ready
             and getattr(batch, "input_embeds", None) is None
-            and (capture or is_plain_greedy(batch))
+            and (capture or sampling_supported(batch))
             and batch.batch_size > 0
             and batch.out_cache_loc is not None
             and batch.out_cache_loc.numel() == rows
@@ -370,16 +369,9 @@ def open_role(
         "none" if role == "target" and cfg.speculative_algorithm is None else draft_mode()
     )
     reasons = []
-    # The host treats a missing graph config as the full backend.
-    graph_config = getattr(cfg, "cuda_graph_config", None)
-    backend = "full" if graph_config is None else graph_config.decode.backend
-    if backend != "full":
-        reasons.append(f"decode.backend={backend!r}, expected 'full'")
     reasons.extend(serving_config_failures(cfg, constraints=constraints))
     if not runner.physical_slots:
         reasons.append("request ids are virtual")
-    if envs.SGLANG_ENABLE_OVERLAP_PLAN_STREAM.get():
-        reasons.append("SGLANG_ENABLE_OVERLAP_PLAN_STREAM is enabled")
     if reasons:
         return decline("; ".join(reasons))
     if role == "nextn" and not mk_draft_enabled():
@@ -402,7 +394,7 @@ def open_role(
     return Binding(
         role,
         configured_draft_mode,
-        cfg.speculative_num_steps,
+        cfg.speculative_num_steps or 0,
         bridge,
         pd_decode=cfg.disaggregation_mode == "decode",
         build_runtime=build_runtime,

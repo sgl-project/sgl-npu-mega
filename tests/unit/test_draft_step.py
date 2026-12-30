@@ -25,6 +25,8 @@ from sgl_npu_mega.integration.policy import draft_mode, mk_draft_enabled
 from sgl_npu_mega.integration.supported_models import GLM52
 from sgl_npu_mega.models.glm52.sglang_bridge import NextNBridge
 
+from tests.unit._fixtures import make_server_cfg
+
 
 def _clear_caches():
     draft_mode.cache_clear()
@@ -32,31 +34,9 @@ def _clear_caches():
 
 
 def _cfg():
-    return NS(
+    """The speculative GLM-5.2 configuration ``open_role`` binds a draft for."""
+    return make_server_cfg(
         cuda_graph_config=None,
-        max_running_requests=1,
-        page_size=128,
-        kv_cache_dtype="fp8_e4m3",
-        disaggregation_mode="null",
-        disable_overlap_schedule=False,
-        attn_dp_size=1,
-        pp_size=1,
-        dp_size=1,
-        ep_size=1,
-        attn_cp_size=1,
-        moe_dp_size=1,
-        dcp_size=1,
-        tp_size=8,
-        enable_return_routed_experts=False,
-        enable_return_indexer_topk=False,
-        enable_hisparse=False,
-        enable_hierarchical_cache=False,
-        enable_lora=False,
-        enable_two_batch_overlap=False,
-        speculative_adaptive=False,
-        enable_multi_layer_eagle=False,
-        speculative_use_rejection_sampling=False,
-        return_hidden_states_mode=None,
         speculative_algorithm="NEXTN",
         speculative_eagle_topk=1,
         speculative_num_steps=7,
@@ -347,23 +327,47 @@ class StepwiseDispatchTests(unittest.TestCase):
             npu.is_current_stream_capturing.return_value = False
             self.assertTrue(draft._can_run_stepwise_draft(binding, batch))
 
-    def test_recorded_step_needs_an_exact_captured_shape(self):
+    def test_forward_dispatch_rebinds_without_overwriting_a_new_owner(self):
+        model_runner = self._runner()
+        original = model_runner.forward
+        loop = Mock()
+        worker = NS(draft_runner=model_runner, draft_forward=loop)
+        runtime = NpuEagleDraftRuntime(worker, self._binding())
+        runtime.release_forward_dispatch()
+        self.assertIs(worker.draft_forward, loop)
+        self.assertIs(model_runner.forward, original)
+        runtime.bind_draft_graphs(self._graph_runner())
+        self.assertIsNot(worker.draft_forward, loop)
+        self.assertIsNot(model_runner.forward, original)
+        replacement = model_runner.forward = Mock()
+        runtime.release_forward_dispatch()
+        runtime.release_forward_dispatch()
+        self.assertIs(worker.draft_forward, loop)
+        self.assertIs(model_runner.forward, replacement)
+
+    def test_recorded_step_pads_within_capture_buckets_and_rejects_oversize(self):
         binding = self._binding()
         backend = NS(get_draft_step_graph=Mock(return_value=object()))
         _, _, runner = self._runtime(binding, backend=backend)
-        for size, native_graph in ((1, False), (2, False), (3, True), (4, False), (5, True)):
+        for size, native_graph in ((1, False), (2, False), (3, False), (4, False), (5, True)):
             with self.subTest(batch_size=size):
                 self.assertEqual(
                     runner.can_run_graph(self._round_batch(binding, size)),
                     native_graph,
                 )
-        # The key is the one the host's execute() would replay.
+        # The key is the one the host's execute() would replay (3 pads to 4).
         backend.get_draft_step_graph.assert_called_with(
             EAGLEDraftCudaGraphRunner._make_graph_key(
                 runner, 4, variant_label=None, attention_variant="dense"
             )
         )
-        self.assertEqual(backend.get_draft_step_graph.call_count, 3)
+        self.assertEqual(backend.get_draft_step_graph.call_count, 4)
+
+        # With padding disabled, uncaptured batch size 3 stays on the native path.
+        runner.disable_padding = True
+        backend.get_draft_step_graph.reset_mock()
+        self.assertTrue(runner.can_run_graph(self._round_batch(binding, 3)))
+        backend.get_draft_step_graph.assert_not_called()
 
     def test_native_metadata_runs_on_fallback_and_with_canary(self):
         binding = self._binding()
@@ -412,6 +416,28 @@ class StepwiseDispatchTests(unittest.TestCase):
             eligible.assert_called_once_with(binding, batch)
             vote.assert_called_once_with(True)
             backend.get_draft_step_graph.assert_called_once()
+
+    def test_preparation_error_raises_or_declines_by_vote_mode(self):
+        for mode in ("replicated", "always"):
+            with self.subTest(mode=mode):
+                binding = self._binding()
+                binding.vote_mode = mode
+                backend = NS(
+                    npu_binding=binding,
+                    get_draft_step_graph=Mock(side_effect=RuntimeError("lookup failed")),
+                )
+                _, _, graph_runner = self._runtime(binding, backend=backend)
+                batch = self._round_batch(binding)
+                with patch.object(draft, "all_admit", side_effect=bool) as vote:
+                    if mode == "replicated":
+                        with self.assertRaisesRegex(RuntimeError, "lookup failed"):
+                            graph_runner.can_run_graph(batch)
+                        vote.assert_not_called()
+                    else:
+                        with self.assertLogs(draft.logger, "WARNING"):
+                            self.assertTrue(graph_runner.can_run_graph(batch))
+                        vote.assert_called_once_with(False)
+                self.assertFalse(hasattr(batch, "_npu_mk_draft_step"))
 
     def test_round_votes_on_session_readiness_and_honors_peer_decline(self):
         binding = self._binding()

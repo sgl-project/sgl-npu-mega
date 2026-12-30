@@ -70,6 +70,47 @@ else:
 
 @unittest.skipUnless(device_dependencies, "requires bladert and torch_npu")
 class TestWeights(unittest.TestCase):
+    def test_k_borrows_only_matching_transposed_storage(self):
+        from sgl_npu_mega.models.glm52.glm5_2_attention import _select_w_kc
+
+        host = torch.randn(2, 512, 192, dtype=torch.bfloat16).transpose(1, 2)
+        value = host.contiguous()
+        with patch("torch_npu.get_npu_format", return_value=2):
+            self.assertIs(_select_w_kc(value, host), host)
+            for candidate in (host + 1, value, None, host[:, :1]):
+                chosen = _select_w_kc(value, candidate)
+                self.assertTrue(chosen.is_contiguous())
+                self.assertTrue(torch.equal(chosen, value))
+
+    def test_writeback_dependencies_preserve_existing_order(self):
+        from sgl_npu_mega.models.glm52.glm5_2_kernel import _order_index_writes
+
+        nodes = [
+            NS(layer_id=f"layer{i}", op_name=name, control_predecessors=())
+            for i in (0, 1, 4, 7)
+            for name in ("ScatterNdUpdate", "ScatterNdUpdate", "AddRmsNorm")
+        ]
+        nodes[8].control_predecessors = (5,)
+        _order_index_writes(nodes)
+        self.assertEqual(nodes[5].control_predecessors, ())
+        self.assertEqual(nodes[8].control_predecessors, (5, 0, 1))
+        self.assertEqual(nodes[11].control_predecessors, (3, 4))
+
+    def test_writeback_dependencies_fused_index_scatter(self):
+        from sgl_npu_mega.models.glm52.glm5_2_kernel import _order_index_writes
+
+        for op_name in ("pack_scatter_dsa_index_k", "pack_scatter_dsa_index_k_fold"):
+            nodes = [
+                NS(layer_id=f"layer{i}", op_name=name, control_predecessors=())
+                for i in (0, 1, 4, 7)
+                for name in (op_name, "AddRmsNorm")
+            ]
+            nodes[5].control_predecessors = (3,)
+            _order_index_writes(nodes)
+            self.assertEqual(nodes[1].control_predecessors, ())
+            self.assertEqual(nodes[5].control_predecessors, (3, 0))
+            self.assertEqual(nodes[7].control_predecessors, (2,))
+
     def test_v_projection_and_attention_norm_preserve_host_weights(self):
         from sgl_npu_mega.models.glm52.glm5_2_attention import Glm52Attention, _select_w_vc
 

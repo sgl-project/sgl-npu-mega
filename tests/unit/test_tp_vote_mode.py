@@ -18,7 +18,7 @@ from sgl_npu_mega.integration.supported_models import GLM52
 from sgl_npu_mega.models.glm52.sglang_bridge import Glm52PackedDecodeBridge, NextNBridge
 
 
-def make_batch(*, mode="decode", bs=1, greedy=True, seq_len=100, rows=1):
+def make_batch(*, mode="decode", bs=1, greedy=True, seq_len=100, rows=1, logprob=False):
     return SimpleNamespace(
         forward_mode=SimpleNamespace(
             is_decode=lambda: mode == "decode",
@@ -27,7 +27,7 @@ def make_batch(*, mode="decode", bs=1, greedy=True, seq_len=100, rows=1):
         ),
         batch_size=bs,
         sampling_info=SimpleNamespace(is_all_greedy=greedy),
-        return_logprob=False,
+        return_logprob=logprob,
         seq_lens_cpu=[seq_len],
         input_ids=SimpleNamespace(numel=lambda: rows),
         out_cache_loc=SimpleNamespace(numel=lambda: rows),
@@ -84,8 +84,9 @@ class ReplicatedDeclineAndFastPathTests(unittest.TestCase):
             ("outside_decode", make_batch(mode="extend"), 1, False, True),
             ("empty_batch", make_batch(bs=0), 0, False, True),
             ("multi_batch", make_batch(bs=2, rows=2), 2, False, False),
-            ("non_greedy", make_batch(greedy=False), 1, False, True),
-            ("capture_skips_greedy", make_batch(greedy=False), 1, True, False),
+            ("non_greedy", make_batch(greedy=False), 1, False, False),
+            ("logprob", make_batch(logprob=True), 1, False, True),
+            ("capture_skips_sampling", make_batch(logprob=True), 1, True, False),
             ("long_window", make_batch(seq_len=16385), 1, False, True),
             ("greedy_single_row", make_batch(), 1, False, False),
         ):
@@ -98,7 +99,8 @@ class ReplicatedDeclineAndFastPathTests(unittest.TestCase):
             ("idle", make_batch(), make_forward(idle=True), True),
             ("empty_batch", make_batch(), make_forward(bs=0), True),
             ("multi_batch", make_batch(bs=2), make_forward(bs=2), False),
-            ("non_greedy", make_batch(greedy=False), make_forward(), True),
+            ("non_greedy", make_batch(greedy=False), make_forward(), False),
+            ("logprob", make_batch(logprob=True), make_forward(), True),
             ("long_window", make_batch(seq_len=16385), make_forward(), True),
             ("greedy_single_row", make_batch(), make_forward(), False),
         ):
@@ -122,7 +124,8 @@ class ReplicatedDeclineAndFastPathTests(unittest.TestCase):
         for mode, batch, generic_ready, expected_route, voted in (
             ("auto", make_batch(mode="extend"), True, TargetRoute.HOST, False),
             ("auto", make_batch(bs=0, rows=0), True, TargetRoute.HOST, False),
-            ("auto", make_batch(greedy=False), True, TargetRoute.HOST, False),
+            ("auto", make_batch(greedy=False), True, TargetRoute.GENERIC, True),
+            ("auto", make_batch(logprob=True), True, TargetRoute.HOST, False),
             ("auto", make_batch(seq_len=16385), True, TargetRoute.HOST, False),
             ("auto", make_batch(), True, TargetRoute.GENERIC, True),
             ("auto", make_batch(), False, TargetRoute.HOST, True),
@@ -153,11 +156,12 @@ class ReplicatedDeclineAndFastPathTests(unittest.TestCase):
             return getattr(fwd, "_npu_mk_draft_graph", None), vote
 
         for mode, batch, voted in (
-            ("auto", make_batch(greedy=False), False),
+            ("auto", make_batch(greedy=False), True),
+            ("auto", make_batch(logprob=True), False),
             ("auto", make_batch(seq_len=16385), False),
             ("auto", make_batch(), True),
             ("replicated", make_batch(), False),
-            ("always", make_batch(greedy=False), True),
+            ("always", make_batch(logprob=True), True),
         ):
             with self.subTest(mode=mode, voted=voted):
                 res, vote = prepare(mode, batch)

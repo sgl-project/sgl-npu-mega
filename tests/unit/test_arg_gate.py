@@ -18,43 +18,9 @@ except Exception as exc:  # pragma: no cover - depends on the runner
 from sgl_npu_mega.integration import arg_gate
 from sgl_npu_mega.integration.supported_models import SUPPORTED_MODELS
 
+from tests.unit._fixtures import make_server_cfg as _cfg
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-
-
-def _cfg(**overrides):
-    base = dict(
-        device="npu",
-        enable_npu_megakernel=True,
-        page_size=128,
-        kv_cache_dtype="fp8_e4m3",
-        disaggregation_mode="null",
-        disable_overlap_schedule=False,
-        attn_dp_size=1,
-        pp_size=1,
-        dp_size=1,
-        ep_size=1,
-        attn_cp_size=1,
-        moe_dp_size=1,
-        dcp_size=1,
-        tp_size=8,
-        enable_return_routed_experts=False,
-        enable_return_indexer_topk=False,
-        enable_hisparse=False,
-        enable_hierarchical_cache=False,
-        enable_lora=False,
-        enable_two_batch_overlap=False,
-        speculative_adaptive=False,
-        enable_multi_layer_eagle=False,
-        speculative_use_rejection_sampling=False,
-        return_hidden_states_mode=None,
-        speculative_algorithm=None,
-        speculative_eagle_topk=None,
-        speculative_num_steps=None,
-        speculative_num_draft_tokens=None,
-        _model_config=NS(hf_config=NS(architectures=["GlmMoeDsaForCausalLM"])),
-    )
-    base.update(overrides)
-    return NS(**base)
 
 
 class ArgGateTests(unittest.TestCase):
@@ -265,7 +231,8 @@ class ArgGateTests(unittest.TestCase):
     def test_supported_table_entry_is_the_glm52_spec_constraints(self):
         from sgl_npu_mega.models.glm52.spec import GLM52
 
-        self.assertIs(GLM52, SUPPORTED_MODELS["GlmMoeDsaForCausalLM"].constraints)
+        for name in ("GlmMoeDsaForCausalLM", "GlmMoeDsaForCausalLMNextN"):
+            self.assertIs(GLM52, SUPPORTED_MODELS[name].constraints)
 
     def test_gate_imports_no_device_stack(self):
         for path in (
@@ -304,6 +271,29 @@ class ArgGateTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_batch_limit_warnings_do_not_hide_hard_failures(self):
+        cfg = _cfg(
+            max_running_requests=32,
+            cuda_graph_config=NS(decode=NS(backend="full", bs=[1, 32])),
+            speculative_algorithm="NEXTN",
+            speculative_eagle_topk=1,
+            speculative_num_steps=5,
+            speculative_num_draft_tokens=6,
+        )
+        self.assertEqual(arg_gate._evaluate(cfg)[0], [])
+        with self.assertLogs(arg_gate.logger, level="WARNING") as caught:
+            arg_gate._around(cfg, Mock())
+        self.assertIn("max_batch_size=16", caught.output[0])
+        self.assertIn("max_verify_tokens=128", caught.output[0])
+        self.assertIn("fall back to the host graph", caught.output[0])
+        # Logging the same batch warning twice is deduplicated like hard failures.
+        with self.assertNoLogs(arg_gate.logger, level="WARNING"):
+            arg_gate._around(cfg, Mock())
+        cfg.page_size = 64
+        with self.assertLogs(arg_gate.logger, level="WARNING") as caught:
+            arg_gate._around(cfg, Mock())
+        self.assertIn("page_size=64, expected 128", caught.output[0])
 
 
 if __name__ == "__main__":

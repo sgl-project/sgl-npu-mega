@@ -26,7 +26,7 @@ class TestGlm52Bridge(unittest.TestCase):
             index_kpool=1, use_fia_nz=False, dsa_kv_cache_store_fp8=True,
             dtype=key.dtype, store_dtype=key.dtype, kv_lora_rank=512, qk_rope_head_dim=64,
             kr_cache_dim=0, index_k_scale_buffer=[scale], start_layer=0, layer_num=2,
-            index_head_dim=128, kv_cache_dim=656, indexer_layer_ids=(0,),
+            index_head_dim=128, kv_cache_dim=656, quant_block_size=128, indexer_layer_ids=(0,),
             indexer_layer_id_to_slot={0: 0},
             get_key_buffer=lambda i: key, get_index_k_buffer=lambda i: index,
             get_index_k_scale_buffer=lambda i: scale,
@@ -148,24 +148,23 @@ class TestGlm52Bridge(unittest.TestCase):
         self.assertEqual((layer.mtp_block.self_attn.layer_id, layer.mtp_block.self_attn.indexer.layer_id), (0, 0))
 
         # Legacy flags + new immutable sampling facts.
-        sampling = NS(is_all_greedy=True)
+        sampling = NS(is_all_greedy=False)
         batch = NS(sampling_info=sampling, return_logprob=False)
-        self.assertTrue(plugin.is_plain_greedy(batch))
+        self.assertTrue(plugin.sampling_supported(batch))
         for field, val in (("grammars", [object()]), ("logit_bias", torch.zeros(1)), ("return_sampling_masks", [True])):
             with patch.object(sampling, field, val, create=True):
-                self.assertFalse(plugin.is_plain_greedy(batch))
+                self.assertFalse(plugin.sampling_supported(batch))
         batch.return_logprob = True
-        self.assertFalse(plugin.is_plain_greedy(batch))
+        self.assertFalse(plugin.sampling_supported(batch))
 
-        facts = NS(all_greedy=True, edits_logits=False)
+        facts = NS(all_greedy=False, edits_logits=False)
         sampling = NS(facts=facts, sampling_mask_batch_indices=None)
         batch = NS(sampling_info=sampling, return_logprob=False)
-        self.assertTrue(plugin.is_plain_greedy(batch))
-        for field, val in (("all_greedy", False), ("edits_logits", True)):
-            with patch.object(facts, field, val):
-                self.assertFalse(plugin.is_plain_greedy(batch))
+        self.assertTrue(plugin.sampling_supported(batch))
+        with patch.object(facts, "edits_logits", True):
+            self.assertFalse(plugin.sampling_supported(batch))
         sampling.sampling_mask_batch_indices = torch.tensor([0])
-        self.assertFalse(plugin.is_plain_greedy(batch))
+        self.assertFalse(plugin.sampling_supported(batch))
 
     def test_multi_request_cross_page_and_buffer_address_reuse(self):
         from bladert.graph.capture.node import _resolve_tensor
@@ -285,6 +284,167 @@ class TestGlm52Bridge(unittest.TestCase):
         self.assertTrue(
             ModelArgsGLM5.from_config(NS(index_share_for_mtp_iteration=True)).index_share_for_mtp_iteration
         )
+
+    def test_validate_pool_requires_128_quant_block_size(self):
+        _, pool, _ = self.fixture()
+        packed.Glm52PackedDecodeBridge._validate_pool(pool, 2)
+        pool.quant_block_size = 64
+        with self.assertRaisesRegex(RuntimeError, "quant_block_size"):
+            packed.Glm52PackedDecodeBridge._validate_pool(pool, 2)
+
+    def test_padded_target_and_suffix_stage_safe_dummy_rows(self):
+        from bladert.graph.capture.node import _resolve_tensor
+
+        req_pool, pool, model = self.fixture(pages=12, req_rows=4)
+        model.config.index_share_for_mtp_iteration = True
+        bridge = packed.NextNBridge(model)
+        raw_bs, padded_bs = 2, 4
+        requests = torch.tensor([3, 1])
+        starts = torch.tensor([125, 142])
+        with (
+            patch.object(packed, "get_token_to_kv_pool", return_value=pool),
+            patch.object(packed, "get_req_to_token_pool", return_value=req_pool),
+        ):
+            # Target decode (width=1), verify (width=4), and verify short.
+            for width, short in ((1, False), (4, False), (4, True)):
+                pos = starts[:, None] + torch.arange(width)
+                slots = req_pool.req_to_token[requests[:, None], pos]
+                batch = NS(
+                    batch_size=raw_bs,
+                    req_pool_indices=requests,
+                    spec_info=None,
+                    out_cache_loc=slots.flatten(),
+                )
+                if width == 1:
+                    result = bridge.build(
+                        batch, pos.flatten() + 7, pos.flatten(), padded_batch_size=padded_bs
+                    )
+                else:
+                    result = bridge.build_target_verify(
+                        batch,
+                        pos.flatten() + 7,
+                        pos.flatten(),
+                        short=short,
+                        padded_batch_size=padded_bs,
+                    )
+                info = result.info
+                self.assertEqual(info.num_tokens, padded_bs * width)
+                self.assertEqual(info.q_seq_len.tolist(), [width] * padded_bs)
+                self.assertEqual(info.kv_seq_len[:raw_bs].tolist(), (starts + width).tolist())
+                self.assertEqual(info.kv_seq_len[raw_bs:].tolist(), [1] * (padded_bs - raw_bs))
+                self.assertEqual(
+                    info.slot_mapping[: raw_bs * width].flatten().tolist(),
+                    slots.flatten().tolist(),
+                )
+                self.assertTrue(torch.all(info.slot_mapping[raw_bs * width :] == 0))
+                self.assertEqual(
+                    result.ids[: raw_bs * width].tolist(), (pos.flatten() + 7).tolist()
+                )
+                self.assertTrue(torch.all(result.ids[raw_bs * width :] == 0))
+                self.assertTrue(torch.all(result.positions[raw_bs * width :] == 0))
+                for row in range(raw_bs, padded_bs):
+                    self.assertEqual(info.block_tables[row, 0].item(), 0)
+                    self.assertTrue(torch.all(info.block_tables[row, 1:] == -1))
+                if short:
+                    self.assertIsNotNone(info.short_context_indices)
+                    padded_sci = info.short_context_indices[raw_bs * width :]
+                    self.assertTrue(torch.all(padded_sci[..., 0] == 0))
+                    self.assertTrue(torch.all(padded_sci[..., 1:] == -1))
+
+            # Draft suffix with SGLang-padded batch (batch_size=4, raw_batch_size=2).
+            steps = 7
+            slots = req_pool.req_to_token[
+                requests[None, :], starts + torch.arange(steps - 1)[:, None]
+            ]
+            all_slots = req_pool.req_to_token[
+                requests[None, :], starts + torch.arange(steps)[:, None]
+            ]
+            padded_out_cache_loc = torch.zeros(padded_bs * steps, dtype=all_slots.dtype)
+            padded_out_cache_loc[: raw_bs * steps].copy_(
+                all_slots.T.contiguous().flatten()
+            )
+            padded_req_indices = torch.zeros(padded_bs, dtype=requests.dtype)
+            padded_req_indices[:raw_bs].copy_(requests)
+            padded_positions = torch.zeros(padded_bs, dtype=starts.dtype)
+            padded_positions[:raw_bs].copy_(starts)
+            seed_topk = torch.full((raw_bs, 2048), 5, dtype=torch.int32)
+            padded_batch = NS(
+                batch_size=padded_bs,
+                req_pool_indices=padded_req_indices,
+                positions=padded_positions,
+                out_cache_loc=padded_out_cache_loc,
+                spec_info=NS(dsa_topk_indices=seed_topk),
+            )
+            hidden = torch.ones(raw_bs, 4, dtype=torch.bfloat16)
+            for short in (False, True):
+                inputs = bridge.draft_round_inputs(
+                    padded_batch,
+                    starts.int(),
+                    hidden,
+                    steps=steps,
+                    short=short,
+                    bind_output=True,
+                    padded_batch_size=padded_bs,
+                )
+                self.assertEqual(inputs["draft_output_buffer"].shape, (steps, padded_bs))
+                self.assertEqual(inputs["target_hidden_states"].shape, (padded_bs, 4))
+                self.assertTrue(torch.all(inputs["target_hidden_states"][:raw_bs] == 1))
+                self.assertTrue(torch.all(inputs["target_hidden_states"][raw_bs:] == 0))
+                if not short:
+                    seed_out = inputs["first_batch_info"].seed_topk_indices
+                    self.assertEqual(seed_out.shape, (padded_bs, 1, 1, 2048))
+                    self.assertTrue(torch.all(seed_out[:raw_bs] == 5))
+                    self.assertTrue(torch.all(seed_out[raw_bs:] == -1))
+                for step, info in enumerate(
+                    (inputs["first_batch_info"], *inputs["next_batch_infos"])
+                ):
+                    self.assertEqual(info.num_tokens, padded_bs)
+                    self.assertEqual(
+                        info.index_rope_positions[:raw_bs].tolist(),
+                        (starts + step).tolist(),
+                    )
+                    self.assertEqual(
+                        info.index_rope_positions[raw_bs:].tolist(),
+                        [0] * (padded_bs - raw_bs),
+                    )
+                    self.assertEqual(
+                        info.kv_seq_len[:raw_bs].tolist(),
+                        starts.tolist(),
+                    )
+                    self.assertEqual(
+                        info.kv_seq_len[raw_bs:].tolist(),
+                        [1] * (padded_bs - raw_bs),
+                    )
+                    self.assertEqual(
+                        info.slot_mapping[:raw_bs].flatten().tolist(),
+                        slots[step].tolist(),
+                    )
+                    self.assertTrue(torch.all(info.slot_mapping[raw_bs:] == 0))
+                    bt = _resolve_tensor(info.block_tables)
+                    for row in range(raw_bs, padded_bs):
+                        self.assertEqual(bt[row, 0].item(), 0)
+                        self.assertTrue(torch.all(bt[row, 1:] == -1))
+
+            # A seed wider than the live rows is not a valid top-k. Padding
+            # zeros must not be copied in as keys.
+            wide_seed = torch.zeros((padded_bs, 2048), dtype=torch.int32)
+            wide_seed[:raw_bs] = 5
+            wide_batch = NS(
+                batch_size=padded_bs,
+                req_pool_indices=padded_req_indices,
+                positions=padded_positions,
+                out_cache_loc=padded_out_cache_loc,
+                spec_info=NS(dsa_topk_indices=wide_seed),
+            )
+            wide = bridge.draft_round_inputs(
+                wide_batch,
+                starts.int(),
+                hidden,
+                steps=steps,
+                short=False,
+                padded_batch_size=padded_bs,
+            )
+            self.assertIsNone(wide["first_batch_info"].seed_topk_indices)
 
 
 if __name__ == "__main__":

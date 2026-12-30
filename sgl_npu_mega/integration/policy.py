@@ -21,6 +21,25 @@ class ModelConstraints:
     kv_cache_dtype: str
     tp_size: int
     max_window: int | None = None
+    min_spec_steps: int = 2
+    max_spec_steps: int | None = None
+    tp_sizes: tuple[int, ...] = ()
+    max_batch_size: int | None = None
+    max_verify_tokens: int | None = None
+
+    def __post_init__(self) -> None:
+        # One source of truth: the declared set must contain the declared size,
+        # otherwise the gate would admit sizes the launch arguments never use.
+        if self.tp_sizes and self.tp_size not in self.tp_sizes:
+            raise ValueError(
+                f"tp_size={self.tp_size} is not in declared tp_sizes={self.tp_sizes}"
+            )
+
+    def declared_tp_sizes(self) -> tuple[int, ...]:
+        """Every TP size this model admits; ``tp_size`` is one of them."""
+        if self.tp_sizes:
+            return self.tp_sizes
+        return (self.tp_size,)
 
 
 def open_native_capture():
@@ -93,6 +112,21 @@ def serving_config_failures(
         failures.append(
             f"disaggregation_mode={disaggregation_mode!r}, expected 'null' or 'decode'"
         )
+    # These two depend only on the resolved arguments and the environment, so
+    # they belong to the same check the argument gate and the binding share:
+    # warn early instead of declining after the weights are loaded.
+    graph_config = getattr(args, "cuda_graph_config", None)
+    backend = "full" if graph_config is None else graph_config.decode.backend
+    if backend != "full":
+        failures.append(f"decode.backend={backend!r}, expected 'full'")
+    try:
+        plan_stream_on = env_flag("SGLANG_ENABLE_OVERLAP_PLAN_STREAM", strict=True)
+    except ValueError as exc:
+        # Fail closed: an unparsable switch must not silently admit MK.
+        failures.append(str(exc))
+    else:
+        if plan_stream_on:
+            failures.append("SGLANG_ENABLE_OVERLAP_PLAN_STREAM is enabled")
     for name in (
         "attn_dp_size",
         "pp_size",
@@ -106,8 +140,14 @@ def serving_config_failures(
         if value != 1:
             failures.append(f"{name}={value}, expected 1")
     tp_size = getattr(args, "tp_size", None)
-    if tp_size != constraints.tp_size:
-        failures.append(f"tp_size={tp_size}, expected {constraints.tp_size}")
+    tp_sizes = constraints.declared_tp_sizes()
+    if tp_size not in tp_sizes:
+        if len(tp_sizes) == 1:
+            failures.append(f"tp_size={tp_size}, expected {constraints.tp_size}")
+        else:
+            failures.append(
+                f"tp_size={tp_size}, expected one of {sorted(tp_sizes)}"
+            )
     for name in (
         "enable_return_routed_experts",
         "enable_return_indexer_topk",
@@ -130,11 +170,14 @@ def serving_config_failures(
     topk = getattr(args, "speculative_eagle_topk", None)
     num_steps = getattr(args, "speculative_num_steps", None)
     num_draft_tokens = getattr(args, "speculative_num_draft_tokens", None)
+    steps = num_steps or 0
+    min_steps, max_steps = constraints.min_spec_steps, constraints.max_spec_steps
     if algorithm is not None and not (
         algorithm in ("NEXTN", "EAGLE")
         and topk == 1
-        and (num_steps or 0) > 1
-        and num_draft_tokens == num_steps + 1
+        and steps >= min_steps
+        and (max_steps is None or steps <= max_steps)
+        and num_draft_tokens == steps + 1
     ):
         failures.append(
             "speculative "
@@ -145,8 +188,79 @@ def serving_config_failures(
     return failures
 
 
-def is_plain_greedy(batch):
-    """Return ``True`` when the batch is greedy-only and has no logit edits."""
+def _configured_batch_limit(args) -> tuple[int | None, str | None]:
+    """Return the largest configured decode batch and where it came from."""
+    candidates: list[tuple[int, str]] = []
+    max_running = getattr(args, "max_running_requests", None)
+    if isinstance(max_running, int) and max_running > 0:
+        candidates.append((max_running, "max_running_requests"))
+    graph_config = getattr(args, "cuda_graph_config", None)
+    decode = None if graph_config is None else getattr(graph_config, "decode", None)
+    if decode is not None:
+        max_bs = getattr(decode, "max_bs", None)
+        if isinstance(max_bs, int) and max_bs > 0:
+            candidates.append((max_bs, "cuda_graph_config.decode.max_bs"))
+        bs = getattr(decode, "bs", None)
+        if isinstance(bs, int):
+            bs = [bs]
+        if isinstance(bs, (list, tuple)):
+            for value in bs:
+                if isinstance(value, int) and value > 0:
+                    candidates.append((value, "cuda_graph_config.decode.bs"))
+    if not candidates:
+        return None, None
+    value, source = max(candidates, key=lambda item: item[0])
+    return value, source
+
+
+def serving_batch_warnings(
+    args,
+    *,
+    constraints: ModelConstraints,
+    role: str | None = None,
+) -> list[str]:
+    """Warn about configured batches that fall back to the host graph.
+
+    These are not binding failures: batches within the declared limits keep
+    using the megakernel, while only the oversized shapes fall back.
+    """
+    batch, batch_source = _configured_batch_limit(args)
+    if batch is None:
+        return []
+    warnings = []
+    if constraints.max_batch_size is not None and batch > constraints.max_batch_size:
+        warnings.append(
+            f"{batch_source}={batch} exceeds max_batch_size={constraints.max_batch_size}; "
+            f"batches above {constraints.max_batch_size} fall back to the host graph"
+        )
+    max_tokens = constraints.max_verify_tokens
+    steps = getattr(args, "speculative_num_steps", None) or 0
+    if (
+        max_tokens is not None
+        and getattr(args, "speculative_algorithm", None) is not None
+        and steps > 0
+        and role != "nextn"
+    ):
+        tokens = batch * (steps + 1)
+        if tokens > max_tokens:
+            warnings.append(
+                f"target verify tokens={batch_source}*(steps+1)={batch}*{steps + 1}={tokens} "
+                f"exceeds max_verify_tokens={max_tokens}; those shapes fall back to the host graph"
+            )
+    return warnings
+
+
+def sampling_supported(batch):
+    """Return ``True`` when MK may serve this batch and SGLang samples its logits.
+
+    MK replays the whole network and hands full logits back, so the host
+    sampler runs unchanged: temperature, top-k / top-p / min-p and per-row
+    seeds all work, and a non-greedy batch is admitted like a greedy one.
+    What stays declined is everything MK does not stage or produce: embedding
+    overrides, logprobs, sampling masks, and the stages that edit logits before
+    the sampler reads them (grammar, watermark, penalties, logit_bias, custom
+    logit processors).
+    """
     sampling = batch.sampling_info
     if (
         sampling is None
@@ -160,14 +274,12 @@ def is_plain_greedy(batch):
     facts = getattr(sampling, "facts", None)
     if facts is not None:
         return (
-            facts.all_greedy
-            and not facts.edits_logits
+            not facts.edits_logits
             and sampling.sampling_mask_batch_indices is None
         )
 
     return (
-        sampling.is_all_greedy
-        and not any(getattr(sampling, "return_sampling_masks", None) or ())
+        not any(getattr(sampling, "return_sampling_masks", None) or ())
         and not getattr(sampling, "grammars", None)
         and not getattr(sampling, "has_custom_logit_processor", False)
         and getattr(sampling, "logit_bias", None) is None
@@ -239,10 +351,15 @@ def _model_context_length(args) -> int:
         if not cfg_path.is_file():
             return 0
         data = json.loads(cfg_path.read_text(encoding="utf-8"))
-        for key in ("max_position_embeddings", "max_seq_len", "n_positions"):
-            value = data.get(key)
-            if isinstance(value, int) and value > 0:
-                return value
+        if not isinstance(data, dict):
+            return 0
+        for source in (data, data.get("text_config")):
+            if not isinstance(source, dict):
+                continue
+            for key in ("max_position_embeddings", "max_seq_len", "n_positions"):
+                value = source.get(key)
+                if isinstance(value, int) and value > 0:
+                    return value
     except (OSError, ValueError, TypeError):
         return 0
     return 0

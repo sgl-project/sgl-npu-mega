@@ -8,7 +8,7 @@ from torch import nn
 
 try:  # NPU-only dependencies: the CPU unit gate must skip, not fail
     import bladert  # noqa: F401
-    import torch_npu  # noqa: F401
+    import torch_npu
 except Exception as exc:  # pragma: no cover - depends on the runner
     raise unittest.SkipTest(f"requires bladert, torch_npu: {exc}") from exc
 
@@ -39,7 +39,9 @@ class Glm52WeightsTests(unittest.TestCase):
         self.assertEqual((q.trans_b, kv.trans_b), (True, False))
         self.assertEqual((q.weight.data_ptr(), q.weight_scale.data_ptr()), (host_w.data_ptr(), host_s.data_ptr()))
         self.assertNotEqual(kv.weight.untyped_storage().data_ptr(), host_w.data_ptr())
-        self.assertTrue(torch.equal(kv.weight_scale, host_s.transpose(0, 1)[128:].reshape(64, 8)))
+        tail = host_s.transpose(0, 1)[128:].reshape(64, 8)
+        self.assertEqual(kv.weight_scale.data_ptr(), tail.data_ptr())
+        self.assertTrue(torch.equal(kv.weight_scale, tail))
         with patch("sgl_npu_mega.layers.quant_linear.mxfp8_projection") as project:
             q(object(), object())
         _, operand, _, scale, dtype = project.call_args.args
@@ -53,6 +55,29 @@ class Glm52WeightsTests(unittest.TestCase):
             glm5_2_state_dict.install_state_dict(model, src, target)
             self.assertEqual((attn.q_a_proj.trans_b, attn.q_a_proj.weight.shape, attn.kv_a_proj_with_mqa.weight.shape),
                              (False, (128, 256), (64, 256)))
+            self.assertNotEqual(attn.kv_a_proj_with_mqa.weight_scale.untyped_storage().data_ptr(), host_s.data_ptr())
+
+        # KV preprocessing must leave the borrowed host storage untouched.
+        src = dict(base_src)
+        with patch.object(weights, "_is_full_transposed_nd", return_value=True):
+            target = weights.prepare_qkv_a_weights(model, src, share_host=True)
+        glm5_2_state_dict.install_state_dict(model, src, target)
+        before, host_ptrs = host_s.clone(), (host_w.data_ptr(), host_s.data_ptr())
+
+        def cast(tensor, _fmt):
+            self.assertEqual(tensor.dtype, host_w.dtype)
+            self.assertNotIn(tensor.untyped_storage().data_ptr(), host_ptrs)
+            return tensor.clone()
+
+        with (patch.object(torch_npu, "get_npu_format", return_value=2),
+              patch.object(torch_npu, "_npu_format_cast", side_effect=cast) as convert):
+            kv.preprocess_weights()
+        self.assertEqual(convert.call_args.args[1], 29)
+        self.assertEqual((host_w.data_ptr(), host_s.data_ptr()), host_ptrs)
+        self.assertTrue(torch.equal(host_s, before))
+        self.assertEqual(kv.weight_scale.data_ptr(), host_s[:, 128:].data_ptr())
+        self.assertTrue(torch.equal(kv._native_weight_scale, before[:, 128:]))
+        self.assertNotEqual(kv._native_weight_scale.untyped_storage().data_ptr(), host_s.data_ptr())
 
     def test_linear_dense_scale_dtype_and_expert_adapters(self):
         # prepare_mxfp8_linear_weight: same shape, transposed, mismatch.
@@ -141,6 +166,21 @@ class Glm52WeightsTests(unittest.TestCase):
         for src_name, expected in cases.items():
             with self.subTest(src=src_name):
                 self.assertEqual(map_sglang_mtp_weight_name(src_name, 78, 1), expected)
+
+    def test_shared_projection_uses_host_scale_tail_only_for_checked_layout(self):
+        prefix = "model.layers.0.self_attn"
+        weight = torch.arange(40, dtype=torch.uint8).reshape(5, 4, 2).transpose(0, 1)
+        target = {
+            prefix + ".q_a_proj.weight_scale": torch.empty(2, 8),
+            prefix + ".kv_a_proj_with_mqa.weight_scale": torch.empty(3, 8),
+        }
+        for shared in ((), (prefix,)):
+            params = {prefix + ".fused_qkv_a_proj_with_mqa.weight_scale_inv": weight}
+            weights.expand_sglang_fused_qkv_a_weights(params, target, shared_q=shared)
+            kv = params[prefix + ".kv_a_proj_with_mqa.weight_scale_inv"]
+            self.assertTrue(torch.equal(kv, weight[:, 2:].transpose(0, 1)))
+            self.assertEqual(kv.untyped_storage().data_ptr() == weight.untyped_storage().data_ptr(),
+                             bool(shared))
 
 
 if __name__ == "__main__":

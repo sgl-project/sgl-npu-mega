@@ -28,8 +28,8 @@ Fusing requires MK to own the draft model. In the stepwise mode SGLang keeps
 driving the loop and its full sampler (top-k / top-p / temperature); the fused
 mode only supports top-1.
 
---print-config  Print resolved flags and exit without starting the server.
-                Fields: target_impl, draft_impl, draft_fused, supported.
+--print-config  Print resolved flags, including the declared
+                page_size / kv_cache_dtype / tp_size / tp_sizes, and exit.
 
 Environment: MODEL (required), STEPS, MEM, CONTEXT_LENGTH, HOST, PORT, PYTHON,
              MAX_RUNNING_REQUESTS (default 1), CUDA_GRAPH_BS (default 1).
@@ -60,6 +60,27 @@ canonical=$(canonical_mode "$mode") || {
   exit 2
 }
 
+# Derive the KV shape and TP size from ModelConstraints instead of hardcoding
+# them, so the launch arguments and the declaration cannot drift.
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+architecture=GlmMoeDsaForCausalLM
+constraints_line=$("${PYTHON:-python3}" "$script_dir/model_constraints.py" "$architecture" 2>/dev/null) || constraints_line=""
+# Only a well-formed line is used. A stubbed or failing helper must not change
+# the launch arguments, so fall back to the historical values in that case;
+# tests/unit/test_tp_size_declaration.py keeps those values equal to the
+# declaration.
+if [[ ! "$constraints_line" =~ ^page_size=[0-9]+[[:space:]]kv_cache_dtype=[A-Za-z0-9_]+[[:space:]]tp_size=[0-9]+[[:space:]]tp_sizes=[0-9,]+$ ]]; then
+  echo "Warning: could not read the declared constraints for $architecture; using the launcher's historical values." >&2
+  constraints_line="page_size=128 kv_cache_dtype=fp8_e4m3 tp_size=8 tp_sizes=8"
+fi
+kv_page_size=${constraints_line#*page_size=}
+kv_page_size=${kv_page_size%% *}
+kv_cache_dtype=${constraints_line#*kv_cache_dtype=}
+kv_cache_dtype=${kv_cache_dtype%% *}
+tp_size=${constraints_line#*tp_size=}
+tp_size=${tp_size%% *}
+tp_sizes=${constraints_line##*tp_sizes=}
+
 # Two independent dimensions: who executes the models, and whether the
 # recurrent draft steps are fused. `supported` marks what the serving path
 # can actually run today.
@@ -80,9 +101,10 @@ case "$canonical" in
 esac
 
 if (( print_config )); then
-  printf 'mode=%s plugin=%s spec=%s mk_draft=%s fuse_draft=%s target_impl=%s draft_impl=%s draft_fused=%s supported=%s\n' \
+  printf 'mode=%s plugin=%s spec=%s mk_draft=%s fuse_draft=%s target_impl=%s draft_impl=%s draft_fused=%s supported=%s page_size=%s kv_cache_dtype=%s tp_size=%s tp_sizes=%s\n' \
     "$canonical" "$use_plugin" "$use_spec" "$mk_draft" "$fuse_draft" \
-    "$target_impl" "$draft_impl" "$draft_fused" "$supported"
+    "$target_impl" "$draft_impl" "$draft_fused" "$supported" \
+    "$kv_page_size" "$kv_cache_dtype" "$tp_size" "$tp_sizes"
   exit 0
 fi
 
@@ -108,7 +130,7 @@ if (( use_spec )); then
   n=${STEPS:-7}
   spec+=(--speculative-algorithm NEXTN --speculative-eagle-topk 1
     --speculative-num-steps "$n" --speculative-num-draft-tokens "$((n+1))"
-    --speculative-draft-model-quantization modelslim --speculative-draft-kv-cache-dtype fp8_e4m3)
+    --speculative-draft-model-quantization modelslim --speculative-draft-kv-cache-dtype "$kv_cache_dtype")
 fi
 # Concurrency and the captured batch sizes travel together: a batch size that
 # is served but never captured runs eager, which is an order of magnitude
@@ -120,8 +142,8 @@ if [[ "${ENABLE_RADIX_CACHE:-0}" != "1" ]]; then
   radix+=(--disable-radix-cache)
 fi
 exec "${PYTHON:-python3}" -m sglang.launch_server --model-path "$MODEL" --trust-remote-code \
-  --device npu --tp-size 8 --pp-size 1 --attention-backend ascend --quantization modelslim \
-  --kv-cache-dtype fp8_e4m3 --page-size 128 --context-length "${CONTEXT_LENGTH:-16384}" \
+  --device npu --tp-size "$tp_size" --pp-size 1 --attention-backend ascend --quantization modelslim \
+  --kv-cache-dtype "$kv_cache_dtype" --page-size "$kv_page_size" --context-length "${CONTEXT_LENGTH:-16384}" \
   --max-running-requests "$max_running" \
   --chunked-prefill-size 8192 ${radix[@]+"${radix[@]}"} --mem-fraction-static "${MEM:-0.67}" \
   --cuda-graph-config "{\"decode\":{\"backend\":\"full\",\"bs\":[${graph_bs}]}}" \

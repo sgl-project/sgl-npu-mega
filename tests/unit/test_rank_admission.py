@@ -136,6 +136,19 @@ def vote(rank, path):
             backend._capture_unit.assert_not_called()
             assert backend._sessions == {}
             warmed.runtime.close.assert_called_once()
+
+            # An allocation error on one rank fails every rank in one vote.
+            allocator.free.reset_mock()
+            if rank == 1:
+                allocator.alloc.side_effect = ValueError("alloc failed")
+            expected = "alloc failed" if rank == 1 else "failed on a TP rank"
+            try:
+                with MegaGraphBackend._borrow_capture_kv(backend, 1, 2):
+                    raise AssertionError("borrow should not yield")
+            except (ValueError, RuntimeError) as exc:
+                assert expected in str(exc), exc
+            if rank == 0:
+                assert allocator.free.call_args.args[0] is scratch
     finally:
         dist.destroy_process_group()
 

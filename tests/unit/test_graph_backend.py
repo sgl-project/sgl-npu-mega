@@ -54,7 +54,7 @@ class CaptureBackendTests(unittest.TestCase):
         # Capture-time replay warmup is covered in test_graph_warmup.py.
         os.environ["SGLANG_NPU_MK_SESSION_WARMUP"] = "0"
         self.addCleanup(os.environ.pop, "SGLANG_NPU_MK_SESSION_WARMUP", None)
-        for name in ("agree_target_route", "all_admit"):
+        for name in ("agree_target_route", "agree_capture_kv", "all_admit"):
             p = patch.object(graph, name, side_effect=lambda v: v)
             p.start()
             self.addCleanup(p.stop)
@@ -242,19 +242,118 @@ class CaptureBackendTests(unittest.TestCase):
             )
         self.assertEqual((packed[0].tolist(), packed[1:].tolist()), ([3, 5], [[0, 0], [0, 0]]))
 
-    def test_padded_draft_fallback_output_copies_and_captured_update(self):
-        from sgl_npu_mega.models.glm52.model_args import bind_captured_update
-
+    def test_padded_draft_replay_uses_megakernel_session_and_rejects_invalid_shapes(self):
         backend = _new_backend()
         backend.npu_binding = NS(role="nextn")
         backend._decode_runner = NS(raw_bs=1)
-        key, batch = ShapeKey(size=2), NS(batch_size=2, _npu_mk_draft_graph=(backend, ShapeKey(size=2), Mock()))
-        with patch.object(graph.NPUCudaGraphBackend, "replay", return_value="native") as native, patch.object(backend, "_replay_fused_draft") as fused:
-            self.assertEqual(backend.replay(key, batch), "native")
-        native.assert_called_once_with(key, batch)
-        fused.assert_not_called()
+        key = ShapeKey(size=2)
+        unit = Mock()
+        batch = NS(batch_size=2, _npu_mk_draft_graph=(backend, key, unit))
+        with (
+            patch.object(graph.NPUCudaGraphBackend, "replay", return_value="native") as native,
+            patch.object(backend, "_replay_fused_draft", return_value="mk") as fused,
+        ):
+            self.assertEqual(backend.replay(key, batch), "mk")
+        native.assert_not_called()
+        fused.assert_called_once_with(
+            key, batch, unit, raw_batch_size=1, padded_batch_size=2
+        )
         self.assertFalse(hasattr(batch, "_npu_mk_draft_graph"))
 
+        # Mismatched padded batch_size or out-of-range raw_bs falls back to native.
+        for raw_bs, batch_size in ((3, 2), (0, 2), (1, 1)):
+            backend._decode_runner = NS(raw_bs=raw_bs)
+            bad = NS(batch_size=batch_size, _npu_mk_draft_graph=(backend, key, unit))
+            with (
+                patch.object(graph.NPUCudaGraphBackend, "replay", return_value="native") as native,
+                patch.object(backend, "_replay_fused_draft") as fused,
+            ):
+                self.assertEqual(backend.replay(key, bad), "native")
+            native.assert_called_once_with(key, bad)
+            fused.assert_not_called()
+            self.assertFalse(hasattr(bad, "_npu_mk_draft_graph"))
+
+    def test_padded_target_replay_forwards_padded_batch_size_and_rejects_ragged(self):
+        backend = _new_backend()
+        unit = Mock()
+        key = ShapeKey(size=4)
+        backend._sessions = {key: unit}
+        backend.npu_binding = NS(
+            role="target",
+            target_route=Mock(return_value=TargetRoute.GENERIC),
+        )
+        backend._decode_runner = NS(bs=4, ragged_verify_mode=False)
+        batch = NS(batch_size=3)
+        with (
+            patch.object(graph.NPUCudaGraphBackend, "replay", return_value="native") as native,
+            patch.object(backend, "_replay_target", return_value="mk") as replay_target,
+        ):
+            self.assertEqual(backend.replay(key, batch), "mk")
+        native.assert_not_called()
+        replay_target.assert_called_once_with(
+            key, batch, unit, variant=TargetRoute.GENERIC, padded_batch_size=4
+        )
+
+        # Ragged verify mode or live batch > padded bucket falls back to native.
+        for runner_ns, live_bs in (
+            (NS(bs=4, ragged_verify_mode=True), 3),
+            (NS(bs=4, ragged_verify_mode=False), 5),
+        ):
+            backend._decode_runner = runner_ns
+            backend.npu_binding.target_route = Mock(
+                side_effect=lambda _b, *, generic_ready, short_ready: (
+                    TargetRoute.GENERIC if generic_ready else TargetRoute.HOST
+                )
+            )
+            bad = NS(batch_size=live_bs)
+            with (
+                patch.object(graph.NPUCudaGraphBackend, "replay", return_value="native") as native,
+                patch.object(backend, "_replay_target") as replay_target,
+            ):
+                self.assertEqual(backend.replay(key, bad), "native")
+            native.assert_called_once_with(key, bad)
+            replay_target.assert_not_called()
+
+    def test_serving_capture_shares_logits_staging(self):
+        from sgl_npu_mega.models.glm52 import glm5_2_kernel as kernel
+
+        runtime = object.__new__(kernel.Glm52MegaKernel)
+        runtime.compute_lm_head, runtime._serving_outputs = True, True
+        runtime.model = NS(model=Mock(return_value=torch.ones(1)), lm_head=Mock())
+        cap = NS(retain_output=Mock(), try_bind_terminal_output=Mock(return_value=True))
+        large, small = torch.ones(8, 4), torch.zeros(2, 4)
+        with patch.object(kernel, "layer_scope", return_value=nullcontext()):
+            runtime.model.lm_head.return_value = large
+            runtime._record_target(cap, None, None, None, None, None)
+            self.assertIs(runtime.outs, large)
+            cap.retain_output.assert_called_with(large)
+            runtime.model.lm_head.return_value = small
+            runtime._record_target(cap, None, None, None, None, None)
+            self.assertEqual((runtime.outs.data_ptr(), runtime.outs.shape), (large.data_ptr(), small.shape))
+            cap.try_bind_terminal_output.return_value = False
+            runtime._record_target(cap, None, None, None, None, None)
+            self.assertIs(runtime.outs, small)
+            cap.retain_output.assert_called_with(small)
+
+    def test_cleanup_releases_draft_dispatch_even_when_closing_fails(self):
+        backend = _new_backend()
+        backend._decode_runner = object()
+        runtime = backend._draft_runtime = Mock()
+        backend._sessions[ShapeKey(size=1)] = Mock()
+        backend._output_copies["logits"] = []
+        with (patch.object(backend, "_close_unit", side_effect=RuntimeError("close")),
+              patch.object(graph.NPUCudaGraphBackend, "cleanup") as host,
+              self.assertRaisesRegex(RuntimeError, "close")):
+            backend.cleanup()
+        runtime.release_forward_dispatch.assert_called_once_with(backend._decode_runner, backend=backend)
+        self.assertFalse(hasattr(backend, "_draft_runtime"))
+        self.assertEqual(backend._output_copies, {})
+        host.assert_called_once_with()
+
+    def test_output_copies_and_captured_update(self):
+        from sgl_npu_mega.models.glm52.model_args import bind_captured_update
+
+        backend = _new_backend()
         src = torch.tensor([1, 2])
         c1 = backend._copy_output("logits", src)
         src.add_(2)
@@ -386,7 +485,7 @@ class CaptureBackendTests(unittest.TestCase):
         bridge.build_target_verify = Mock(side_effect=lambda b, ids, pos, *, short=False: NS(info=short_info if short else generic_info, ids=ids, positions=pos))
         generic, short = Mock(outputs=(torch.ones(8, 2), torch.ones(8, 3))), Mock(outputs=(torch.zeros(8, 2), torch.zeros(8, 3)))
         npu_binding.runtime.capture_target_graph.side_effect = [[short], [generic]]
-        key = object()
+        key = ShapeKey(size=1)
         with (
             patch.object(graph.NPUCudaGraphBackend, "capture_one"),
             patch.object(graph.NPUCudaGraphBackend, "replay", return_value="host") as host,

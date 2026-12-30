@@ -152,7 +152,7 @@ class PluginSurfaceTests(unittest.TestCase):
             patch.object(arg_gate, "_architectures", return_value=("ExampleTarget",)),
             patch("sgl_npu_mega.integration.policy.serving_config_failures") as check,
         ):
-            arg_gate._failures(cfg)
+            arg_gate._evaluate(cfg)
         check.assert_called_once_with(cfg, constraints=provider.constraints)
 
     def test_binding_audit_is_optional(self):
@@ -293,6 +293,15 @@ class HostContractTests(unittest.TestCase):
             rt.bind_draft_graphs(second)
             rt.bind_draft_graphs(first)
             self.assertIs(first.can_run_graph, installed)
+            first.backend = Mock()
+            for runner in (first, second):
+                batch = NS()
+                with patch.object(rt, "_prepare_stepwise", return_value=False) as prepare:
+                    runner.can_run_graph(batch)
+                if mode == "stepwise":
+                    prepare.assert_called_once_with(runner, runner.backend, batch)
+                else:
+                    self.assertIs(rt._prepared_batch, batch)
             replacement = NpuEagleDraftRuntime(Mock(), NS(draft_mode=mode, pd_decode=False))
             replacement.bind_draft_graphs(first)
             self.assertIs(first.can_run_graph.__wrapped__, installed.__wrapped__)
@@ -304,13 +313,12 @@ class HostContractTests(unittest.TestCase):
         sw_orig_loop = sw_worker.draft_forward
         sw_orig_fwd = sw_worker.draft_runner.forward
         sw_runner = Mock()
-        sw_rt = NpuEagleDraftRuntime(sw_worker, NS(draft_mode="stepwise", pd_decode=True))
+        NpuEagleDraftRuntime(sw_worker, NS(draft_mode="stepwise", pd_decode=True))
         installed_draft = sw_worker.draft
         installed_loop = sw_worker.draft_forward
         installed_fwd = sw_worker.draft_runner.forward
-        sw_rt._install_pd_draft_guard()
-        self.assertIs(sw_worker.draft, installed_draft)
         sw_rt2 = NpuEagleDraftRuntime(sw_worker, NS(draft_mode="stepwise", pd_decode=True))
+        self.assertIs(sw_worker.draft, installed_draft)
         self.assertIs(sw_worker.draft.__wrapped__, sw_orig_draft)
         self.assertIs(sw_worker.draft_forward, installed_loop)
         self.assertIs(sw_worker.draft_runner.forward, installed_fwd)

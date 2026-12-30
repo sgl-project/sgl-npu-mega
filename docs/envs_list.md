@@ -8,6 +8,7 @@ Runtime and build environment variables read or enforced by `sgl-npu-mega`.
 | --- | --- | --- | --- |
 | `SGLANG_NPU_MK_DRAFT_DECODE` | `1` | `integration/policy.py` | Enable MegaKernel execution for NextN draft (boolean via `env_flag(..., strict=True)`; must be enabled when fused draft is enabled). |
 | `SGLANG_NPU_FUSE_DRAFT_DECODE` | `1` | `integration/policy.py` | Fused whole-round draft when true, stepwise single-step draft when false (boolean via `env_flag(..., strict=True)`). |
+| `SGLANG_GLM52_MK_P2P_POLICY` | `1` | `models/glm52/glm5_2_collectives.py` | Apply the GLM-5.3 P2P OneShot ceiling of 384 KiB and TwoShot up to 2 MiB during capture when fixed Vector lanes are supported (boolean via `env_flag(..., strict=True)`; `0` keeps the default policy). |
 | `SGLANG_NPU_MK_TP_VOTE` | `replicated` | `integration/binding.py` | Per-step TP vote policy (`replicated`, `auto`, or `always`; parsed via `env_choice`, PD decode forces `always`). |
 | `SGLANG_NPU_MK_STAGE_PREWARM` | `1` | `integration/graph_backend.py` | Prewarm serving metadata staging after capture (boolean via `env_flag(..., default=True)`). |
 | `SGLANG_NPU_MK_SESSION_WARMUP` | `1` | `integration/graph_backend.py` | Replay each Session once on temporary KV before publication (boolean via `env_flag(..., default=True)`). |
@@ -23,7 +24,7 @@ Runtime and build environment variables read or enforced by `sgl-npu-mega`.
 | Variable | Default | Reader | Description |
 | --- | --- | --- | --- |
 | `SGLANG_PLUGINS` | Unset | SGLang `srt/plugins` | Plugin allowlist; when set, must include `npu_megakernel`. |
-| `SGLANG_ENABLE_OVERLAP_PLAN_STREAM` | `0` | `integration/binding.py` | Must be `0` for MegaKernel admission (set to `0` by `scripts/launch.sh`). |
+| `SGLANG_ENABLE_OVERLAP_PLAN_STREAM` | `0` | `integration/policy.py` | Must be `0` for MegaKernel admission (set to `0` by `scripts/launch.sh`). |
 | `SGLANG_ENABLE_EMBED_REPLICATION` | `1` (launch) | SGLang embedding layer | Input embeddings must be replicated across TP ranks. |
 | `SCHEDULING_MODE` | `static` | `bladert` / `integration/policy.py` | BladeRT scheduling mode on Ascend 950 (`static` or `dynamic`; read once at import). |
 | `MK_CACHE_DIR` | `${XDG_CACHE_HOME:-~/.cache}/megakernel` | `bladert` | Persistent native sub-function compilation cache root. |

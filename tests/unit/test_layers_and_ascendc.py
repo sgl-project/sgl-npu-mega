@@ -35,6 +35,40 @@ class RMSNormTests(unittest.TestCase):
         self.assertTrue(torch.allclose(out_res, x32))
 
 
+class _NpuDevice:
+    def __init__(self, kind="npu"):
+        self.type, self.index = kind, None
+
+    def __eq__(self, other):
+        return isinstance(other, _NpuDevice) and self.type == other.type
+
+
+class _NpuTensor:
+    """A CPU tensor that reports an NPU device to the wrapper guards."""
+
+    def __init__(self, tensor, device):
+        self._tensor, self.device = tensor, device
+        self.dtype, self.shape, self.ndim = tensor.dtype, tensor.shape, tensor.ndim
+
+    def is_contiguous(self):
+        return self._tensor.is_contiguous()
+
+    def numel(self):
+        return self._tensor.numel()
+
+    def reshape(self, *args):
+        return _NpuTensor(self._tensor.reshape(*args), self.device)
+
+    def view(self, *args):
+        return _NpuTensor(self._tensor.view(*args), self.device)
+
+    def detach(self):
+        return _NpuTensor(self._tensor.detach(), self.device)
+
+    def contiguous(self):
+        return _NpuTensor(self._tensor.contiguous(), self.device)
+
+
 class AscendCWrapperTests(unittest.TestCase):
     def test_try_direct_route_propagates_failure_after_quant(self):
         try:
@@ -97,6 +131,586 @@ class AscendCWrapperTests(unittest.TestCase):
             self.assertIsNone(cap_res.outputs[0]._base)
             self.assertEqual((cap_res.outputs[0].data_ptr(), cap_res.outputs[0].untyped_storage()._cdata),
                              (written.data_ptr(), written.untyped_storage()._cdata))
+
+
+    def test_pack_scatter_dsa_index_k_guards_and_dispatch(self):
+        try:
+            from sgl_npu_mega.operators.ascendc import pack_scatter_dsa_index_k
+        except Exception as exc:  # pragma: no cover - depends on bladert/torch_npu
+            raise unittest.SkipTest(f"requires bladert/torch_npu: {exc}") from exc
+
+        device = _NpuDevice()
+        rows, slots = 2, 16
+        k = _NpuTensor(torch.zeros(rows, 128, dtype=torch.float8_e4m3fn), device)
+        scale = _NpuTensor(torch.zeros(rows, dtype=torch.float32), device)
+        slot_mapping = _NpuTensor(torch.arange(rows, dtype=torch.int32), device)
+        k_cache = _NpuTensor(torch.zeros(slots, 128, dtype=torch.float8_e4m3fn), device)
+        scale_cache = _NpuTensor(torch.zeros(slots, 1, dtype=torch.float32), device)
+        capture = NS(retain_output=Mock())
+
+        with patch.object(
+            pack_scatter_dsa_index_k, "ASCENDC_OPS", "/fake/ascendc_ops.so"
+        ), patch.object(
+            pack_scatter_dsa_index_k, "_payload_available", return_value=True
+        ):
+            # Capture=None, missing payload, non-NPU, bad dtype/layout/geometry decline.
+            self.assertIsNone(
+                pack_scatter_dsa_index_k.try_pack_scatter_dsa_index_k(
+                    None, k_cache, scale_cache, slot_mapping, k, scale
+                )
+            )
+            with patch.object(pack_scatter_dsa_index_k, "ASCENDC_OPS", None):
+                self.assertIsNone(
+                    pack_scatter_dsa_index_k.try_pack_scatter_dsa_index_k(
+                        capture, k_cache, scale_cache, slot_mapping, k, scale
+                    )
+                )
+            with patch.object(
+                pack_scatter_dsa_index_k, "_payload_available", return_value=False
+            ):
+                self.assertIsNone(
+                    pack_scatter_dsa_index_k.try_pack_scatter_dsa_index_k(
+                        capture, k_cache, scale_cache, slot_mapping, k, scale
+                    )
+                )
+            cpu = _NpuDevice("cpu")
+            bad_cases = (
+                (
+                    _NpuTensor(k._tensor, cpu),
+                    scale,
+                    slot_mapping,
+                    k_cache,
+                    scale_cache,
+                ),
+                (
+                    _NpuTensor(torch.zeros(rows, 128, dtype=torch.uint8), device),
+                    scale,
+                    slot_mapping,
+                    k_cache,
+                    scale_cache,
+                ),
+                (
+                    _NpuTensor(torch.zeros(rows, 64, dtype=torch.float8_e4m3fn), device),
+                    scale,
+                    slot_mapping,
+                    k_cache,
+                    scale_cache,
+                ),
+                (
+                    _NpuTensor(torch.zeros(128, rows, dtype=torch.float8_e4m3fn).t(), device),
+                    scale,
+                    slot_mapping,
+                    k_cache,
+                    scale_cache,
+                ),
+                (
+                    k,
+                    _NpuTensor(torch.zeros(rows, 1, dtype=torch.bfloat16), device),
+                    slot_mapping,
+                    k_cache,
+                    scale_cache,
+                ),
+                (
+                    k,
+                    scale,
+                    _NpuTensor(torch.arange(rows, dtype=torch.float32), device),
+                    k_cache,
+                    scale_cache,
+                ),
+                (
+                    k,
+                    scale,
+                    slot_mapping,
+                    _NpuTensor(torch.zeros(slots, 64, dtype=torch.float8_e4m3fn), device),
+                    scale_cache,
+                ),
+                (
+                    k,
+                    scale,
+                    slot_mapping,
+                    k_cache,
+                    _NpuTensor(torch.zeros(slots, 1, dtype=torch.bfloat16), device),
+                ),
+                (
+                    _NpuTensor(torch.zeros(257, 128, dtype=torch.float8_e4m3fn), device),
+                    _NpuTensor(torch.zeros(257, dtype=torch.float32), device),
+                    _NpuTensor(torch.arange(257, dtype=torch.int32), device),
+                    k_cache,
+                    scale_cache,
+                ),
+                (
+                    k,
+                    scale,
+                    slot_mapping,
+                    _NpuTensor(torch.zeros(0, 128, dtype=torch.float8_e4m3fn), device),
+                    _NpuTensor(torch.zeros(0, 1, dtype=torch.float32), device),
+                ),
+                (
+                    _NpuTensor(torch.zeros(0, 128, dtype=torch.float8_e4m3fn), device),
+                    _NpuTensor(torch.zeros(0, dtype=torch.float32), device),
+                    _NpuTensor(torch.arange(0, dtype=torch.int32), device),
+                    k_cache,
+                    scale_cache,
+                ),
+                (
+                    k,
+                    _NpuTensor(torch.zeros(rows, dtype=torch.float32), cpu),
+                    slot_mapping,
+                    k_cache,
+                    scale_cache,
+                ),
+                (
+                    k,
+                    scale,
+                    _NpuTensor(torch.arange(rows, dtype=torch.int64), cpu),
+                    k_cache,
+                    scale_cache,
+                ),
+                (
+                    k,
+                    scale,
+                    _NpuTensor(torch.arange(rows + 1, dtype=torch.int64), device),
+                    k_cache,
+                    scale_cache,
+                ),
+                (
+                    k,
+                    _NpuTensor(torch.zeros(rows, 2, dtype=torch.float32), device),
+                    slot_mapping,
+                    k_cache,
+                    scale_cache,
+                ),
+                (
+                    k,
+                    _NpuTensor(
+                        torch.zeros(rows * 2, 1, dtype=torch.float32)[::2], device
+                    ),
+                    slot_mapping,
+                    k_cache,
+                    scale_cache,
+                ),
+                (
+                    k,
+                    scale,
+                    slot_mapping,
+                    _NpuTensor(
+                        torch.zeros(slots, 256, dtype=torch.float8_e4m3fn)[:, ::2],
+                        device,
+                    ),
+                    scale_cache,
+                ),
+                (
+                    k,
+                    scale,
+                    slot_mapping,
+                    _NpuTensor(torch.zeros(slots, 128, dtype=torch.uint8), device),
+                    scale_cache,
+                ),
+                (
+                    k,
+                    scale,
+                    slot_mapping,
+                    _NpuTensor(k_cache._tensor, cpu),
+                    scale_cache,
+                ),
+                (
+                    k,
+                    scale,
+                    slot_mapping,
+                    k_cache,
+                    _NpuTensor(torch.zeros(slots, 2, dtype=torch.float32), device),
+                ),
+                (
+                    k,
+                    scale,
+                    slot_mapping,
+                    k_cache,
+                    _NpuTensor(scale_cache._tensor, cpu),
+                ),
+            )
+            for args in bad_cases:
+                self.assertIsNone(
+                    pack_scatter_dsa_index_k.try_pack_scatter_dsa_index_k(capture, *args)
+                )
+
+            written_k = _NpuTensor(torch.zeros(slots, 128, dtype=torch.float8_e4m3fn), device)
+            written_scale = _NpuTensor(torch.zeros(slots, 1, dtype=torch.float32), device)
+            fake_op = Mock(return_value=(written_k, written_scale))
+            with patch.object(
+                torch.ops.mk_ascendc,
+                "pack_scatter_dsa_index_k",
+                fake_op,
+                create=True,
+            ):
+                packed = pack_scatter_dsa_index_k.try_pack_scatter_dsa_index_k(
+                    capture, k_cache, scale_cache, slot_mapping, k, scale
+                )
+            self.assertIsNotNone(packed)
+            out_k, out_scale = packed
+            self.assertEqual(
+                (out_k.dtype, tuple(out_k.shape)), (torch.float8_e4m3fn, (slots, 128))
+            )
+            self.assertEqual(
+                (out_scale.dtype, tuple(out_scale.shape)), (torch.float32, (slots, 1))
+            )
+            fake_op.assert_called_once()
+            args = fake_op.call_args.args
+            self.assertEqual(len(args), 6)
+            self.assertEqual((args[0].dtype, tuple(args[0].shape)), (torch.float8_e4m3fn, (rows, 128)))
+            self.assertEqual((args[1].dtype, tuple(args[1].shape)), (torch.float32, (rows, 1)))
+            self.assertEqual((tuple(args[2].shape), args[2].dtype), ((rows,), torch.int32))
+            self.assertEqual((args[3].dtype, tuple(args[3].shape)), (torch.float8_e4m3fn, (slots, 128)))
+            self.assertEqual((args[4].dtype, tuple(args[4].shape)), (torch.float32, (slots, 1)))
+            self.assertEqual(args[5], rows)
+            # Detach the view so stacked per-layer cache slices keep distinct IDs.
+            self.assertIsNone(args[3]._tensor._base)
+            self.assertIsNone(args[4]._tensor._base)
+            self.assertEqual(capture.retain_output.call_count, 2)
+            capture.retain_output.assert_any_call(written_k)
+            capture.retain_output.assert_any_call(written_scale)
+
+            # Real bridge path: [rows, 1] int64 slots and [rows, 1] FP32 scales.
+            capture.retain_output.reset_mock()
+            fake_op.reset_mock()
+            real_slots = _NpuTensor(torch.zeros(rows, 1, dtype=torch.int64), device)
+            real_scale = _NpuTensor(torch.zeros(rows, 1, dtype=torch.float32), device)
+            with patch.object(
+                torch.ops.mk_ascendc,
+                "pack_scatter_dsa_index_k",
+                fake_op,
+                create=True,
+            ):
+                packed = pack_scatter_dsa_index_k.try_pack_scatter_dsa_index_k(
+                    capture, k_cache, scale_cache, real_slots, k, real_scale,
+                )
+            self.assertIsNotNone(packed)
+            args = fake_op.call_args.args
+            self.assertEqual(
+                (args[1].dtype, tuple(args[1].shape)), (torch.float32, (rows, 1))
+            )
+            self.assertEqual(
+                (args[2].dtype, tuple(args[2].shape)), (torch.int64, (rows,))
+            )
+            self.assertEqual(args[5], rows)
+            self.assertEqual(capture.retain_output.call_count, 2)
+
+            # CaptureResult carries both cache aliases as detached output IDs.
+            captured = (
+                torch.zeros(rows, 128, dtype=torch.float8_e4m3fn),
+                torch.zeros(rows, 1, dtype=torch.float32),
+                slot_mapping._tensor,
+                torch.zeros(slots, 128, dtype=torch.float8_e4m3fn),
+                torch.zeros(slots, 1, dtype=torch.float32),
+            )
+            cap_res = pack_scatter_dsa_index_k.PackScatterDsaIndexKOp().capture(
+                *captured, rows
+            )
+            self.assertEqual(len(cap_res.inputs), 5)
+            self.assertEqual(len(cap_res.outputs), 2)
+            for actual, expected in zip(cap_res.inputs, captured, strict=True):
+                self.assertIs(actual, expected)
+            for out, cache in zip(cap_res.outputs, cap_res.inputs[3:], strict=True):
+                self.assertIsNot(out, cache)
+                self.assertIsNone(out._base)
+                self.assertEqual(out.data_ptr(), cache.data_ptr())
+                self.assertEqual(
+                    out.untyped_storage()._cdata, cache.untyped_storage()._cdata
+                )
+            self.assertEqual(cap_res.options["attrs"], {"blocks": rows, "num_slots": slots})
+
+    def test_pack_scatter_dsa_index_k_fold_guards_and_dispatch(self):
+        try:
+            from sgl_npu_mega.operators.ascendc import pack_scatter_dsa_index_k_fold
+        except Exception as exc:  # pragma: no cover - depends on bladert/torch_npu
+            raise unittest.SkipTest(f"requires bladert/torch_npu: {exc}") from exc
+
+        device = _NpuDevice()
+        cpu = _NpuDevice("cpu")
+        rows, slots = 2, 16
+        k = _NpuTensor(torch.zeros(rows, 128, dtype=torch.bfloat16), device)
+        slot_mapping = _NpuTensor(torch.arange(rows, dtype=torch.int32), device)
+        k_cache = _NpuTensor(torch.zeros(slots, 128, dtype=torch.float8_e4m3fn), device)
+        scale_cache = _NpuTensor(torch.zeros(slots, 1, dtype=torch.float32), device)
+        capture = NS(retain_output=Mock())
+
+        def call(*args, **kwargs):
+            return pack_scatter_dsa_index_k_fold.try_pack_scatter_dsa_index_k_fold(
+                capture, *args, **kwargs
+            )
+
+        with patch.object(
+            pack_scatter_dsa_index_k_fold, "ASCENDC_OPS", "/fake/ascendc_ops.so"
+        ), patch.object(
+            pack_scatter_dsa_index_k_fold, "_payload_available", return_value=True
+        ):
+            # Capture=None, missing payload, non-NPU, bad dtype/layout/geometry decline.
+            self.assertIsNone(
+                pack_scatter_dsa_index_k_fold.try_pack_scatter_dsa_index_k_fold(
+                    None, k_cache, scale_cache, slot_mapping, k
+                )
+            )
+            with patch.object(pack_scatter_dsa_index_k_fold, "ASCENDC_OPS", None):
+                self.assertIsNone(call(k_cache, scale_cache, slot_mapping, k))
+            with patch.object(
+                pack_scatter_dsa_index_k_fold, "_payload_available", return_value=False
+            ):
+                self.assertIsNone(call(k_cache, scale_cache, slot_mapping, k))
+            bad_cases = (
+                # k: device, dtype, width, layout, row window
+                (_NpuTensor(k._tensor, cpu), slot_mapping, k_cache, scale_cache),
+                (
+                    _NpuTensor(torch.zeros(rows, 128, dtype=torch.float32), device),
+                    slot_mapping,
+                    k_cache,
+                    scale_cache,
+                ),
+                (
+                    _NpuTensor(torch.zeros(rows, 128, dtype=torch.float8_e4m3fn), device),
+                    slot_mapping,
+                    k_cache,
+                    scale_cache,
+                ),
+                (
+                    _NpuTensor(torch.zeros(rows, 64, dtype=torch.bfloat16), device),
+                    slot_mapping,
+                    k_cache,
+                    scale_cache,
+                ),
+                (
+                    _NpuTensor(torch.zeros(128, rows, dtype=torch.bfloat16).t(), device),
+                    slot_mapping,
+                    k_cache,
+                    scale_cache,
+                ),
+                (
+                    _NpuTensor(torch.zeros(257, 128, dtype=torch.bfloat16), device),
+                    _NpuTensor(torch.arange(257, dtype=torch.int32), device),
+                    k_cache,
+                    scale_cache,
+                ),
+                (
+                    _NpuTensor(torch.zeros(0, 128, dtype=torch.bfloat16), device),
+                    _NpuTensor(torch.arange(0, dtype=torch.int32), device),
+                    k_cache,
+                    scale_cache,
+                ),
+                # slot_mapping: dtype, device, length
+                (
+                    k,
+                    _NpuTensor(torch.arange(rows, dtype=torch.float32), device),
+                    k_cache,
+                    scale_cache,
+                ),
+                (
+                    k,
+                    _NpuTensor(torch.arange(rows, dtype=torch.int64), cpu),
+                    k_cache,
+                    scale_cache,
+                ),
+                (
+                    k,
+                    _NpuTensor(torch.arange(rows + 1, dtype=torch.int64), device),
+                    k_cache,
+                    scale_cache,
+                ),
+                # k_cache: device, dtype, width, layout, slot count
+                (
+                    k,
+                    slot_mapping,
+                    _NpuTensor(k_cache._tensor, cpu),
+                    scale_cache,
+                ),
+                (
+                    k,
+                    slot_mapping,
+                    _NpuTensor(torch.zeros(slots, 128, dtype=torch.uint8), device),
+                    scale_cache,
+                ),
+                (
+                    k,
+                    slot_mapping,
+                    _NpuTensor(torch.zeros(slots, 64, dtype=torch.float8_e4m3fn), device),
+                    scale_cache,
+                ),
+                (
+                    k,
+                    slot_mapping,
+                    _NpuTensor(
+                        torch.zeros(slots, 256, dtype=torch.float8_e4m3fn)[:, ::2],
+                        device,
+                    ),
+                    scale_cache,
+                ),
+                (
+                    k,
+                    slot_mapping,
+                    _NpuTensor(torch.zeros(0, 128, dtype=torch.float8_e4m3fn), device),
+                    _NpuTensor(torch.zeros(0, 1, dtype=torch.float32), device),
+                ),
+                # scale_cache: device, dtype, shape
+                (
+                    k,
+                    slot_mapping,
+                    k_cache,
+                    _NpuTensor(scale_cache._tensor, cpu),
+                ),
+                (
+                    k,
+                    slot_mapping,
+                    k_cache,
+                    _NpuTensor(torch.zeros(slots, 1, dtype=torch.bfloat16), device),
+                ),
+                (
+                    k,
+                    slot_mapping,
+                    k_cache,
+                    _NpuTensor(torch.zeros(slots, 2, dtype=torch.float32), device),
+                ),
+                (
+                    k,
+                    slot_mapping,
+                    k_cache,
+                    _NpuTensor(torch.zeros(slots, dtype=torch.float32), device),
+                ),
+            )
+            for args in bad_cases:
+                self.assertIsNone(call(*args), msg=f"expected decline for {args}")
+
+            written_k = _NpuTensor(
+                torch.zeros(slots, 128, dtype=torch.float8_e4m3fn), device
+            )
+            written_scale = _NpuTensor(torch.zeros(slots, 1, dtype=torch.float32), device)
+            fake_op = Mock(return_value=(written_k, written_scale))
+            with patch.object(
+                torch.ops.mk_ascendc,
+                "pack_scatter_dsa_index_k_fold",
+                fake_op,
+                create=True,
+            ):
+                packed = call(k_cache, scale_cache, slot_mapping, k)
+            self.assertIsNotNone(packed)
+            out_k, out_scale = packed
+            self.assertEqual(
+                (out_k.dtype, tuple(out_k.shape)), (torch.float8_e4m3fn, (slots, 128))
+            )
+            self.assertEqual(
+                (out_scale.dtype, tuple(out_scale.shape)), (torch.float32, (slots, 1))
+            )
+            fake_op.assert_called_once()
+            args = fake_op.call_args.args
+            self.assertEqual(len(args), 6)
+            self.assertEqual(
+                (args[0].dtype, tuple(args[0].shape)), (torch.bfloat16, (rows, 128))
+            )
+            self.assertEqual((tuple(args[1].shape), args[1].dtype), ((rows,), torch.int32))
+            self.assertEqual(
+                (args[2].dtype, tuple(args[2].shape)), (torch.float8_e4m3fn, (slots, 128))
+            )
+            self.assertEqual(
+                (args[3].dtype, tuple(args[3].shape)), (torch.float32, (slots, 1))
+            )
+            self.assertEqual(args[4], rows)
+            self.assertEqual(args[5], 1)
+            # Detach the view so stacked per-layer cache slices keep distinct IDs.
+            self.assertIsNone(args[2]._tensor._base)
+            self.assertIsNone(args[3]._tensor._base)
+            self.assertEqual(capture.retain_output.call_count, 2)
+            capture.retain_output.assert_any_call(written_k)
+            capture.retain_output.assert_any_call(written_scale)
+
+            # fold=0 means the row is already rotated; it reaches the kernel as-is.
+            capture.retain_output.reset_mock()
+            fake_op.reset_mock()
+            with patch.object(
+                torch.ops.mk_ascendc,
+                "pack_scatter_dsa_index_k_fold",
+                fake_op,
+                create=True,
+            ):
+                self.assertIsNotNone(
+                    call(k_cache, scale_cache, slot_mapping, k, fold=0)
+                )
+            self.assertEqual(fake_op.call_args.args[5], 0)
+
+            # Real bridge path: [rows, 1] int64 slots.
+            capture.retain_output.reset_mock()
+            fake_op.reset_mock()
+            real_slots = _NpuTensor(torch.zeros(rows, 1, dtype=torch.int64), device)
+            with patch.object(
+                torch.ops.mk_ascendc,
+                "pack_scatter_dsa_index_k_fold",
+                fake_op,
+                create=True,
+            ):
+                self.assertIsNotNone(call(k_cache, scale_cache, real_slots, k))
+            args = fake_op.call_args.args
+            self.assertEqual(
+                (args[1].dtype, tuple(args[1].shape)), (torch.int64, (rows,))
+            )
+            self.assertEqual(capture.retain_output.call_count, 2)
+
+        # CaptureResult carries both cache aliases as detached output IDs.
+        captured = (
+            torch.zeros(rows, 128, dtype=torch.bfloat16),
+            torch.arange(rows, dtype=torch.int32),
+            torch.zeros(slots, 128, dtype=torch.float8_e4m3fn),
+            torch.zeros(slots, 1, dtype=torch.float32),
+        )
+        cap_res = pack_scatter_dsa_index_k_fold.PackScatterDsaIndexKFoldOp().capture(
+            *captured, rows, 1
+        )
+        self.assertEqual(len(cap_res.inputs), 4)
+        self.assertEqual(len(cap_res.outputs), 2)
+        for actual, expected in zip(cap_res.inputs, captured, strict=True):
+            self.assertIs(actual, expected)
+        for out, cache in zip(cap_res.outputs, cap_res.inputs[2:], strict=True):
+            self.assertIsNot(out, cache)
+            self.assertIsNone(out._base)
+            self.assertEqual(out.data_ptr(), cache.data_ptr())
+            self.assertEqual(
+                out.untyped_storage()._cdata, cache.untyped_storage()._cdata
+            )
+        self.assertEqual(
+            cap_res.options["attrs"],
+            {"blocks": rows, "num_slots": slots, "fold": 1},
+        )
+
+        with self.assertRaises(NotImplementedError):
+            pack_scatter_dsa_index_k_fold.PackScatterDsaIndexKFoldOp().eager(
+                *captured, rows, 1
+            )
+
+    def test_split_last_dim_guards_and_dispatch(self):
+        try:
+            from sgl_npu_mega.operators.ascendc import split_last_dim
+        except Exception as exc:  # pragma: no cover - depends on bladert/torch_npu
+            raise unittest.SkipTest(f"requires bladert/torch_npu: {exc}") from exc
+
+        device, capture = _NpuDevice(), object()
+        x = _NpuTensor(torch.zeros(25, 1, 64, dtype=torch.bfloat16), device)
+        split = split_last_dim.try_split_last_dim
+        with patch.object(split_last_dim, "_available", return_value=False):
+            self.assertIsNone(split(x, 32, capture))
+        with patch.object(split_last_dim, "_available", return_value=True):
+            self.assertIsNone(split(x, 32, None))
+            for tensor, width in (
+                (_NpuTensor(x._tensor, _NpuDevice("cpu")), 32),
+                (_NpuTensor(x._tensor.float(), device), 32),
+                (_NpuTensor(torch.zeros(0, 64, dtype=torch.bfloat16), device), 32),
+                (_NpuTensor(torch.zeros(1, 8208, dtype=torch.bfloat16), device), 32),
+                (x, 8), (x, 0), (x, 64),
+            ):
+                self.assertIsNone(split(tensor, width, capture))
+            op = Mock(return_value=(torch.zeros(25, 16), torch.zeros(25, 48)))
+            with patch.object(torch.ops.mk_ascendc, "split_last_dim", op, create=True):
+                first, second = split(x, 16, capture)
+            source, width, blocks = op.call_args.args
+            self.assertEqual((tuple(source.shape), width, blocks), ((25, 64), 16, 24))
+            self.assertEqual((tuple(first.shape), tuple(second.shape)), ((25, 1, 16), (25, 1, 48)))
+
+        result = split_last_dim.SplitLastDimOp().capture(torch.zeros(2, 64, dtype=torch.bfloat16), 16, 2)
+        self.assertEqual([tuple(t.shape) for t in result.outputs], [(2, 16), (2, 48)])
+        self.assertEqual(result.options["attrs"], {"first_width": 16, "blocks": 2})
 
 
 class RegressionTests(unittest.TestCase):
