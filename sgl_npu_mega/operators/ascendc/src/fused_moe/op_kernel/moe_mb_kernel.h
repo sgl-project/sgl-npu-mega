@@ -3025,14 +3025,14 @@ __aicore__ __attribute__((noinline)) void stage7_fused_scatter_mte64_post_aiv(
     __ubuf__ uint8_t* ub = (__ubuf__ uint8_t*)asc_get_phy_buf_addr(0);
     __ubuf__ bfloat16_t* my_ub = reinterpret_cast<__ubuf__ bfloat16_t*>(ub); // [0 .. 10,240 B) contiguous!
 
-    // Disjoint UB layout across Phase 7a/7b/7c (<= 176.25 KiB for rows<=24, <= 136 KiB for rows>24):
-    //   rows <= 24: [0..10K) my_ub, [10K..11K) tp_ub, [16K..56K) qbuf[0..1] (reused by peers_ub [16K..96K)),
-    //               [96K..96.3K) seen_self/stamp/seen, [104K..110K) post+comb+pre, [112K..132K) h_all, [144K..176.25K) dst[2]
-    //   rows >  24: [0..10K) my_ub, [10K..11K) tp_ub, [16K..27.8K) scratch (seen_self @ 27,904),
-    //               [40K..46K) post+comb+pre, [48K..88K) h_all, [96K..136K) qbuf[0..1] (reused by dst[2] [96K..128.25K))
-    const unsigned post_off = (rows <= 24u) ? 106496u : 40960u;
-    const unsigned h_off    = (rows <= 24u) ? 114688u : 49152u;
-    const unsigned dst_off  = (rows <= 24u) ? 147456u : 98304u;
+    // Disjoint UB layout across Phase 7a/7b/7c (<= 156.25 KiB for rows<=24, <= 136 KiB for rows>24):
+    //   rows <= 24: [0..10K) my_ub, [10K..11K) tp_ub, [16K..56K) qbuf[0..1] (reused by 1-Hop sentinel scratch [16K..91.25K)),
+    //               [92K..98.25K) post+comb+pre, [100K..120K) h_all (<=2 quarters), [124K..156.25K) dst[2]+ss_out
+    //   rows >  24: [0..10K) my_ub, [10K..11K) tp_ub, [16K..28.75K) 2-Hop RS+AG sentinel scratch,
+    //               [40K..46K) post+comb+pre, [48K..88K) h_all (<=4 quarters), [96K..136K) qbuf[0..1] (reused by dst[2])
+    const unsigned post_off = (rows <= 24u) ? 94208u  : 40960u;
+    const unsigned h_off    = (rows <= 24u) ? 102400u : 49152u;
+    const unsigned dst_off  = (rows <= 24u) ? 126976u : 98304u;
     const unsigned qbuf_off = (rows <= 24u) ? 16384u  : 98304u;
     __ubuf__ float* post_all     = reinterpret_cast<__ubuf__ float*>(ub + post_off);
     __ubuf__ float* comb_all     = post_all + 256u;
@@ -3103,14 +3103,8 @@ __aicore__ __attribute__((noinline)) void stage7_fused_scatter_mte64_post_aiv(
             if (ql + 2u < my_cnt) asc_sync_notify(PIPE_V, PIPE_MTE2, ev);
         }
         asc_set_ctrl(saved_ctrl);
-        // Exact minimal my_ub sync (no PIPE_ALL stall!):
-        //   rows<=24: PIPE_V ub2ub reads my_ub -> PIPE_V barrier; rows>24: PIPE_MTE3 ub2gm reads my_ub -> V->MTE3 fence.
-        if (rows <= 24u) {
-            asc_sync_pipe(PIPE_V);
-        } else {
-            asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID4);
-            asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID4);
-        }
+        // Both rows<=24 (mb64) and rows>24 (mb64_rsag) read my_ub on PIPE_V first (sanitize):
+        asc_sync_pipe(PIPE_V);
     }
 
     // ---- Phase 7b: Contiguous UB-in-place 64-AIV MTE64 AllReduce (PreloadSeenOnly=true: seen_self preloaded, h/post/comb/pre overlapped in RTT!) ----

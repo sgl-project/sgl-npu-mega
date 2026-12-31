@@ -16,6 +16,11 @@
 #include "c_api/asc_simd.h"
 #include "sync_common.h"
 #include "indexer_radix_topk.h"
+#include "mte_sentinel_common.h"
+
+#ifndef V41_MTE_POLL_LIMIT
+#define V41_MTE_POLL_LIMIT 8388608
+#endif
 
 namespace dsv41_qli_detail {
 
@@ -121,6 +126,29 @@ __aicore__ inline uint32_t map_phys_page64(
 // Map AIC block `blk` (0..31) to `(my_b, shard_beg, my_shards, local_s)` via shared helper.
 using dsv41::resolve_req_shards;
 using dsv41::resolve_shard_assignment;
+
+// Uniform TP8 S/8 sequence-sharding range computation (identical across AIC, AIV Stage 1/2, and all 8 ranks).
+// Splits `total_tiles` contiguously across 8 ranks when `tp_world == 8 && total_tiles > thresh` and
+// per-rank candidate block count fits inside the 8 KiB sentinel packet (covers up to 147,456 keys).
+__aicore__ inline bool compute_s8_tile_range(
+        uint32_t total_tiles, uint32_t emit_candidates,
+        uint32_t tp_rank, uint32_t tp_world, uint32_t s8_min_tiles,
+        uint32_t& rank_ti_beg, uint32_t& rank_tiles) {
+    const uint32_t thresh = (s8_min_tiles > 0u) ? s8_min_tiles : 32u;
+    const uint32_t max_rank_tiles = (total_tiles + 7u) >> 3;
+    const bool can_bmax = (emit_candidates == 0u)
+        || (max_rank_tiles * 16u <= dsv41_sent::qli_s8::kMaxBmaxPerRank);
+    if (tp_world == 8u && total_tiles > thresh && can_bmax) {
+        const uint32_t r_base = total_tiles >> 3;
+        const uint32_t r_rem  = total_tiles & 7u;
+        rank_ti_beg = tp_rank * r_base + ((tp_rank < r_rem) ? tp_rank : r_rem);
+        rank_tiles  = r_base + ((tp_rank < r_rem) ? 1u : 0u);
+        return true;
+    }
+    rank_ti_beg = 0u;
+    rank_tiles  = total_tiles;
+    return false;
+}
 
 #endif  // __DAV_C310_CUBE__ || __DAV_C310_VEC__
 
@@ -536,6 +564,86 @@ __simd_vf__ inline void vf_widen_u16_to_i32(__ubuf__ int32_t* dst_i32, __ubuf__ 
     }
 }
 
+// Pure-SIMD gather `dst[j] = src_tbl[pos_u16[j]]` for u16 scores in Stage 2a local Top-K.
+__simd_vf__ inline void vf_gather_u16_by_u16(
+        __ubuf__ uint16_t* dst, __ubuf__ uint16_t* src_tbl,
+        __ubuf__ uint16_t* pos_u16, uint32_t count) {
+    uint32_t rem16 = count;
+    for (uint32_t i = 0u; i < count; i += 128u) {
+        vector_bool m16 = asc_update_mask_b16(rem16);
+        vector_uint16_t p16 = asc_loadalign(pos_u16 + i);
+        vector_uint16_t v16;
+        asc_gather(v16, src_tbl, p16, m16);
+        asc_storealign(dst + i, v16, m16);
+    }
+    asc_mem_bar(VST_VLD);
+}
+
+// Encode `n_valid <= 512` non-negative int32 indices (< 2^30) into 15-bit-safe u32 words
+// `(u & 0x7FFF) | ((u >> 15) << 16)` (bit 15 = 0 in BOTH u16 halves -> zero false 0xFFFF sentinels!),
+// padding `[n_valid..512)` with `0x7FFE7FFE`. Both `dst_u32` and `src_i32` are 256B-aligned.
+__simd_vf__ inline void vf_encode_15b_u32_512(
+        __ubuf__ uint32_t* dst_u32, __ubuf__ int32_t* src_i32, uint32_t n_valid) {
+    vector_bool m32 = asc_create_mask_b32(PAT_ALL);
+    vector_int32_t ar = asc_arange(int32_t(0));
+    vector_int32_t v_lim = asc_duplicate_scalar(static_cast<int32_t>(n_valid), m32);
+    vector_uint32_t mask15 = asc_duplicate_scalar(0x7FFFu, m32);
+    vector_uint32_t pad = asc_duplicate_scalar(0x7FFE7FFEu, m32);
+    for (uint32_t i = 0u; i < 512u; i += 64u) {
+        vector_uint32_t u = asc_loadalign(reinterpret_cast<__ubuf__ uint32_t*>(src_i32 + i));
+        vector_uint32_t lo = asc_and(u, mask15, m32);
+        vector_uint32_t hi = asc_and(asc_shiftright_scalar(u, 15, m32), mask15, m32);
+        vector_uint32_t enc = asc_or(lo, asc_shiftleft_scalar(hi, 16, m32), m32);
+        vector_int32_t idx = asc_add_scalar(ar, static_cast<int32_t>(i), m32);
+        vector_uint32_t out = asc_select(enc, pad, asc_lt(idx, v_lim, m32));
+        asc_storealign(dst_u32 + i, out, m32);
+    }
+    asc_mem_bar(VST_VLD);
+}
+
+// Decode 512 15-bit-safe u32 words back to exact int32 indices (`256B`-aligned fast path).
+__simd_vf__ inline void vf_decode_15b_u32_512(
+        __ubuf__ int32_t* dst_i32, __ubuf__ uint32_t* src_u32) {
+    vector_bool m32 = asc_create_mask_b32(PAT_ALL);
+    vector_uint32_t mask15 = asc_duplicate_scalar(0x7FFFu, m32);
+    for (uint32_t i = 0u; i < 512u; i += 64u) {
+        vector_uint32_t w = asc_loadalign(src_u32 + i);
+        vector_uint32_t lo = asc_and(w, mask15, m32);
+        vector_uint32_t hi = asc_and(asc_shiftright_scalar(w, 16, m32), mask15, m32);
+        vector_uint32_t dec = asc_or(lo, asc_shiftleft_scalar(hi, 15, m32), m32);
+        asc_storealign(reinterpret_cast<__ubuf__ uint32_t*>(dst_i32 + i), dec, m32);
+    }
+    asc_mem_bar(VST_VLD);
+}
+
+// Copy 512 u16 scores (`256B`-aligned fast path).
+__simd_vf__ inline void vf_copy_u16_512(__ubuf__ uint16_t* dst, __ubuf__ uint16_t* src) {
+    vector_bool m16 = asc_create_mask_b16(PAT_ALL);
+    for (uint32_t i = 0u; i < 512u; i += 128u) {
+        asc_storealign(dst + i, asc_loadalign(src + i), m16);
+    }
+    asc_mem_bar(VST_VLD);
+}
+
+// Clamp any 0xFFFF u16 word to 0xFFFE across `vecs128 * 256 B` (guarantees zero false 0xFFFF sentinels
+// while preserving sortable_u16 max ordering on scores & candidate block maxima).
+__simd_vf__ inline void vf_clamp_no_ffff_u16(__ubuf__ uint32_t* buf32, uint16_t vecs128) {
+    vector_bool m32 = asc_create_mask_b32(PAT_ALL);
+    vector_uint32_t mask16 = asc_duplicate_scalar(0xFFFFu, m32);
+    vector_uint32_t repl16 = asc_duplicate_scalar(0xFFFEu, m32);
+    for (uint16_t v = 0u; v < vecs128; ++v) {
+        vector_uint32_t w  = asc_loadalign(buf32 + static_cast<unsigned>(v) * 64u);
+        vector_uint32_t lo = asc_and(w, mask16, m32);
+        vector_uint32_t hi = asc_shiftright_scalar(w, 16, m32);
+        lo = asc_select(repl16, lo, asc_eq(reinterpret_cast<vector_int32_t&>(lo),
+                                           reinterpret_cast<vector_int32_t&>(mask16), m32));
+        hi = asc_select(repl16, hi, asc_eq(reinterpret_cast<vector_int32_t&>(hi),
+                                           reinterpret_cast<vector_int32_t&>(mask16), m32));
+        asc_storealign(buf32 + static_cast<unsigned>(v) * 64u,
+                       asc_or(lo, asc_shiftleft_scalar(hi, 16, m32), m32), m32);
+    }
+}
+
 #endif  // __DAV_C310_VEC__
 
 #if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
@@ -595,6 +703,9 @@ __aicore__ inline void qli_device_body(
     uint32_t cand_topk_blocks       = static_cast<uint32_t>(params_i32_gm[7]);
     const uint32_t mode_flag        = static_cast<uint32_t>(params_i32_gm[8]);
     const uint32_t max_idx_pages    = static_cast<uint32_t>(params_i32_gm[9]);
+    const uint32_t tp_rank          = static_cast<uint32_t>(params_i32_gm[10]);
+    const uint32_t tp_world         = static_cast<uint32_t>(params_i32_gm[11]);
+    const uint32_t s8_min_tiles     = static_cast<uint32_t>(params_i32_gm[12]);
 
     if (T == 0u || T > kMaxT || bs == 0u || bs > kMaxBs || cmp_ratio == 0u) {
         return;
@@ -663,9 +774,12 @@ __aicore__ inline void qli_device_body(
         && (max_eff_b <= topk) && (emit_candidates == 0u || max_eff_b <= cand_eff_lim);
     const uint32_t total_pages_b = req_skip ? 0u : ((max_eff_b + kIdxPageKeys - 1u) / kIdxPageKeys);
     const uint32_t total_tiles = (total_pages_b + 1u) >> 1;
-    const uint32_t base_ti = total_tiles / my_shards;
-    const uint32_t rem_ti  = total_tiles % my_shards;
-    const uint32_t ti_beg  = local_s * base_ti + ((local_s < rem_ti) ? local_s : rem_ti);
+    uint32_t rank_ti_beg = 0u, rank_tiles = total_tiles;
+    (void)compute_s8_tile_range(
+        total_tiles, emit_candidates, tp_rank, tp_world, s8_min_tiles, rank_ti_beg, rank_tiles);
+    const uint32_t base_ti = rank_tiles / my_shards;
+    const uint32_t rem_ti  = rank_tiles % my_shards;
+    const uint32_t ti_beg  = rank_ti_beg + local_s * base_ti + ((local_s < rem_ti) ? local_s : rem_ti);
     const uint32_t my_tiles = base_ti + ((local_s < rem_ti) ? 1u : 0u);
     const uint32_t pg_beg = ti_beg * 2u;
     const uint32_t pg_end_raw = (ti_beg + my_tiles) * 2u;
@@ -913,6 +1027,7 @@ __aicore__ inline void qli_device_body(
     auto* seq_q_ub    = reinterpret_cast<__ubuf__ int32_t*>(ub + 128u);   // 64 B
     auto* aux_res_ub  = reinterpret_cast<__ubuf__ int32_t*>(ub + 192u);   // 64 B
     auto* pos_seqk_ub = ub + 256u;                                        // 512 B (<= 64 * 8 B)
+    auto* wins_ub     = reinterpret_cast<__ubuf__ uint64_t*>(ub + 768u);  // 64 B (8 x uint64 windows)
 
     // Load small metadata via MTE2 DMA (always coherent even with BladeRT no_dcci=True!).
     asc_copy_gm2ub_align(params_ub, const_cast<__gm__ int32_t*>(params_i32_gm), 64u);
@@ -931,6 +1046,9 @@ __aicore__ inline void qli_device_body(
     uint32_t cand_topk_blocks       = static_cast<uint32_t>(params_ub[7]);
     const uint32_t mode_flag        = static_cast<uint32_t>(params_ub[8]);
     const uint32_t max_idx_pages    = static_cast<uint32_t>(params_ub[9]);
+    const uint32_t tp_rank          = static_cast<uint32_t>(params_ub[10]);
+    const uint32_t tp_world         = static_cast<uint32_t>(params_ub[11]);
+    const uint32_t s8_min_tiles     = static_cast<uint32_t>(params_ub[12]);
 
     if (T == 0u || T > kMaxT || bs == 0u || bs > kMaxBs || cmp_ratio == 0u) {
         return;
@@ -942,6 +1060,11 @@ __aicore__ inline void qli_device_body(
         ? ((T * 8u + 31u) & ~31u) : ((bs * 4u + 31u) & ~31u);
     asc_copy_gm2ub_align(pos_seqk_ub, const_cast<__gm__ uint8_t*>(
         reinterpret_cast<__gm__ const uint8_t*>(positions_or_seqk_gm)), pos_bytes);
+    if (tp_world == 8u) {
+        asc_copy_gm2ub_align(
+            reinterpret_cast<__ubuf__ int32_t*>(wins_ub),
+            const_cast<__gm__ int32_t*>(params_i32_gm + 16u), 64u);
+    }
     asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID2);
     asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID2);
 
@@ -1034,9 +1157,12 @@ __aicore__ inline void qli_device_body(
         && (max_eff_b <= topk) && (emit_candidates == 0u || max_eff_b <= cand_eff_lim);
     const uint32_t total_pages_b = req_skip ? 0u : ((max_eff_b + kIdxPageKeys - 1u) / kIdxPageKeys);
     const uint32_t total_tiles = (total_pages_b + 1u) >> 1;
-    const uint32_t base_ti = total_tiles / my_shards;
-    const uint32_t rem_ti  = total_tiles % my_shards;
-    const uint32_t ti_beg  = local_s * base_ti + ((local_s < rem_ti) ? local_s : rem_ti);
+    uint32_t rank_ti_beg = 0u, rank_tiles = total_tiles;
+    (void)compute_s8_tile_range(
+        total_tiles, emit_candidates, tp_rank, tp_world, s8_min_tiles, rank_ti_beg, rank_tiles);
+    const uint32_t base_ti = rank_tiles / my_shards;
+    const uint32_t rem_ti  = rank_tiles % my_shards;
+    const uint32_t ti_beg  = rank_ti_beg + local_s * base_ti + ((local_s < rem_ti) ? local_s : rem_ti);
     const uint32_t my_tiles = base_ti + ((local_s < rem_ti) ? 1u : 0u);
     const uint32_t pg_beg = ti_beg * 2u;
     (void)max_idx_pages;
@@ -1297,6 +1423,27 @@ __aicore__ inline void qli_device_body(
         }
         const uint32_t eff_t = get_eff(t, tok_r, tok_b);
 
+        // Compute request-level max_eff_b and TP8 S/8 activation identically to Stage 1!
+        const uint32_t req_q_beg = static_cast<uint32_t>(cu_q_ub[tok_b]);
+        const uint32_t req_q_end = static_cast<uint32_t>(cu_q_ub[tok_b + 1u]);
+        uint32_t req_q_len = (req_q_end > req_q_beg) ? (req_q_end - req_q_beg) : 0u;
+        if (req_q_len > kMaxQPerReq) req_q_len = kMaxQPerReq;
+        uint32_t req_max_eff = 0u;
+        for (uint32_t r = 0u; r < req_q_len; ++r) {
+            const uint32_t e = get_eff(req_q_beg + r, r, tok_b);
+            if (e > req_max_eff) req_max_eff = e;
+        }
+        const bool req_skip_s2 = (req_q_end <= req_q_beg + kMaxQPerReq)
+            && (req_max_eff <= topk) && (emit_candidates == 0u || req_max_eff <= cand_eff_lim);
+        const uint32_t req_total_pages = req_skip_s2 ? 0u : ((req_max_eff + kIdxPageKeys - 1u) / kIdxPageKeys);
+        const uint32_t req_total_tiles = (req_total_pages + 1u) >> 1;
+        uint32_t my_rank_ti_beg = 0u, my_rank_tiles = req_total_tiles;
+        const bool req_use_s8 = compute_s8_tile_range(
+            req_total_tiles, emit_candidates, tp_rank, tp_world, s8_min_tiles,
+            my_rank_ti_beg, my_rank_tiles);
+        const bool need_bmax_comm = req_use_s8 && (emit_candidates != 0u) && (eff_t > cand_eff_lim);
+        bool s8_bmax_done = false;
+
         // Stage 2a UB map (peak = 139,776 B = 136.5 KiB <= 192 KiB; metadata [0..1024) intact).
         auto* s2_cnt_ub    = reinterpret_cast<__ubuf__ uint32_t*>(ub + 1024u);    // 1,024 B (32 x 32 B)
         auto* s2_sc_ub     = reinterpret_cast<__ubuf__ uint16_t*>(ub + 2048u);    // 33,280 B (16640 x 2)
@@ -1355,27 +1502,338 @@ __aicore__ inline void qli_device_body(
             asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
             asc_sync_wait(PIPE_S, PIPE_V, EVENT_ID0);
 
-            if (total_cands <= topk) {
-                vf_copy_i32_pad_neg1(s2_out_ub, s2_idx_ub, total_cands, topk);
-            } else {
-                vf_radix_topk_u16<false>(s2_pos_ub, nullptr, s2_sc_ub, total_cands, topk);
-                asc_sync_pipe(PIPE_V);
-                vf_gather_i32_by_u16(s2_out_ub, s2_idx_ub, s2_pos_ub, topk);
-                if (topk < kTopKMax) {
+            if (!req_use_s8) {
+                if (total_cands <= topk) {
+                    vf_copy_i32_pad_neg1(s2_out_ub, s2_idx_ub, total_cands, topk);
+                } else {
+                    vf_radix_topk_u16<false>(s2_pos_ub, nullptr, s2_sc_ub, total_cands, topk);
                     asc_sync_pipe(PIPE_V);
-                    vf_copy_i32_pad_neg1(s2_out_ub, s2_out_ub, topk, kTopKMax);
+                    vf_gather_i32_by_u16(s2_out_ub, s2_idx_ub, s2_pos_ub, topk);
+                    if (topk < kTopKMax) {
+                        asc_sync_pipe(PIPE_V);
+                        vf_copy_i32_pad_neg1(s2_out_ub, s2_out_ub, topk, kTopKMax);
+                    }
+                    asc_sync_pipe(PIPE_V);
+                    vf_bitonic_sort_u32_512(s2_out_ub);
                 }
+                asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                asc_copy_ub2gm_align(
+                    out_indices_gm + static_cast<uint64_t>(t) * topk, s2_out_ub, topk * 4u);
+            } else {
+                // =================================================================
+                // TP8 S/8 1-Hop 0xFFFF Sentinel Direct PUSH + Exact Global Top-K
+                // =================================================================
+                // Step A: Keep local Top-`loc_cnt` (<= topk <= 512) scores & indices in [136704..139776).
+                uint32_t loc_cnt = total_cands;
+                if (total_cands <= topk) {
+                    if (total_cands > 0u) {
+                        const uint32_t sc_b = ((total_cands * 2u + 31u) & ~31u);
+                        const uint32_t ix_b = ((total_cands * 4u + 31u) & ~31u);
+                        asc_copy_ub2ub(s2_stage_sc, s2_sc_ub, sc_b);
+                        asc_copy_ub2ub(s2_stage_idx, s2_idx_ub, ix_b);
+                        asc_sync_pipe(PIPE_V);
+                    }
+                } else {
+                    vf_radix_topk_u16<false>(s2_pos_ub, nullptr, s2_sc_ub, total_cands, topk);
+                    asc_sync_pipe(PIPE_V);
+                    vf_gather_u16_by_u16(s2_stage_sc, s2_sc_ub, s2_pos_ub, topk);
+                    vf_gather_i32_by_u16(s2_stage_idx, s2_idx_ub, s2_pos_ub, topk);
+                    asc_sync_pipe(PIPE_V);
+                    loc_cnt = topk;
+                }
+
+                // Step B: Pack 256B-aligned packet at [1024..9216) & exchange across all 8 ranks.
+                // UB map during comm ([136704..139776) preserved until packet is packed):
+                //   send_pkt_ub : [1024 .. 9216)     (8,192 B, 256B-aligned)
+                //   recv_pkts_ub: [9216 .. 74752)    (8 x <= 8,192 B, 256B-aligned)
+                //   ffff_ub     : [74752 .. 82944)   (8,192 B, 256B-aligned)
+                //   verdict     : [82944 .. 83200)   (256 B)
+                namespace sent = dsv41_sent::qli_s8;
+                constexpr auto lmode_win = asc_load_l2_cache_mode::NOTALLOC_CLEAN;
+                constexpr auto smode_win = asc_store_l2_cache_mode::NOTALLOC_CLEAN;
+
+                uint32_t num_blks_t = (eff_t + kCandBlockSize - 1u) / kCandBlockSize;
+                if (num_blks_t > kMaxCandBlocks) num_blks_t = kMaxCandBlocks;
+                const uint32_t my_blk_beg = my_rank_ti_beg * 16u;
+                const uint32_t my_blk_end_raw = (my_rank_ti_beg + my_rank_tiles) * 16u;
+                const uint32_t my_blk_end = (my_blk_end_raw < num_blks_t) ? my_blk_end_raw : num_blks_t;
+                const uint32_t my_bmax_cnt =
+                    (need_bmax_comm && my_blk_end > my_blk_beg) ? (my_blk_end - my_blk_beg) : 0u;
+                const uint32_t max_rank_bmax = ((req_total_tiles + 7u) >> 3) * 16u;
+                const uint32_t push_bytes = need_bmax_comm
+                    ? ((sent::kPktBmaxOff + max_rank_bmax * 2u + 255u) & ~255u)
+                    : sent::kPktNoBmaxBytes;
+                const uint16_t push_vecs = static_cast<uint16_t>(push_bytes >> 8);
+                const uint16_t total_vecs = static_cast<uint16_t>(push_vecs * 8u);
+
+                auto* send_pkt_ub  = ub + 1024u;
+                auto* recv_pkts_ub = ub + 9216u;
+                auto* ffff_ub      = reinterpret_cast<__ubuf__ uint16_t*>(ub + 74752u);
+                auto* verdict      = reinterpret_cast<__ubuf__ uint32_t*>(ub + 82944u);
+
+                dsv41_sent::zero_u8_256_vf(send_pkt_ub, push_vecs);
+                dsv41_sent::fill_ffff_u16_vf(ffff_ub, push_vecs);
                 asc_sync_pipe(PIPE_V);
-                vf_bitonic_sort_u32_512(s2_out_ub);
+
+                if (loc_cnt > 0u) {
+                    const uint32_t sc_b = ((loc_cnt * 2u + 31u) & ~31u);
+                    asc_copy_ub2ub(send_pkt_ub + sent::kPktScOff,
+                                   reinterpret_cast<__ubuf__ uint8_t*>(s2_stage_sc), sc_b);
+                }
+                vf_encode_15b_u32_512(
+                    reinterpret_cast<__ubuf__ uint32_t*>(send_pkt_ub + sent::kPktIdxOff),
+                    s2_stage_idx, loc_cnt);
+                if (my_bmax_cnt > 0u) {
+                    asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID4);
+                    asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID4);
+                    const uint32_t bmax_dma_b = ((my_bmax_cnt * 2u + 31u) & ~31u);
+                    asc_copy_gm2ub_align(
+                        reinterpret_cast<__ubuf__ uint16_t*>(send_pkt_ub + sent::kPktBmaxOff),
+                        ws_block_max + static_cast<uint64_t>(t) * kMaxCandBlocks + my_blk_beg,
+                        bmax_dma_b);
+                    asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID4);
+                    asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID4);
+                }
+                asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID4);
+                asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID4);
+                auto* pkt_hdr = reinterpret_cast<__ubuf__ uint32_t*>(send_pkt_ub);
+                pkt_hdr[0] = loc_cnt;
+                pkt_hdr[1] = my_bmax_cnt;
+                asc_sync_notify(PIPE_S, PIPE_V, EVENT_ID4);
+                asc_sync_wait(PIPE_S, PIPE_V, EVENT_ID4);
+                vf_clamp_no_ffff_u16(reinterpret_cast<__ubuf__ uint32_t*>(send_pkt_ub), push_vecs);
+                asc_sync_pipe(PIPE_V);
+                asc_copy_ub2ub(recv_pkts_ub + tp_rank * push_bytes, send_pkt_ub, push_bytes);
+                asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID4);
+                asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID4);
+                asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID4);
+                asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID4);
+                asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID4);
+                asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID4);
+
+                __gm__ uint32_t* windows[8];
+                #pragma unroll
+                for (uint32_t r = 0u; r < 8u; ++r) {
+                    windows[r] = reinterpret_cast<__gm__ uint32_t*>(wins_ub[r]);
+                }
+                uint32_t rot7 = t;
+                while (rot7 >= 7u) rot7 -= 7u;
+
+                __gm__ uint32_t* self = windows[tp_rank] + sent::kBaseWords + t * 8u;
+                const uint64_t saved_ctrl = asc_get_ctrl();
+                const uint32_t old = asc_load_dev(self);
+                const uint32_t orig_status = asc_load_dev(self + 1u);
+                uint32_t status = orig_status;
+                const uint32_t epoch = status ? old : (old + 1u);
+                const uint32_t slot  = epoch & (dsv41_sent::kRing - 1u);
+                const uint32_t lane_base   = sent::kPayloadBase + slot * sent::kBankWords + t * sent::kLaneWords;
+                const uint32_t my_push_off = lane_base + tp_rank * sent::kSliceWords;
+
+                asc_set_ctrl(saved_ctrl & ~(1ULL << 49));
+                if (!status) {
+                    uint32_t idx7 = rot7;
+                    for (uint32_t k = 0u, k_lim = 7u - (tp_rank >> 3); k < k_lim; ++k) {
+                        const uint32_t dst = (tp_rank + 1u + idx7) & 7u;
+                        idx7 = (idx7 == 6u) ? 0u : (idx7 + 1u);
+                        asc_copy_ub2gm_align(
+                            reinterpret_cast<__gm__ uint8_t*>(windows[dst] + my_push_off),
+                            send_pkt_ub, 1u, push_bytes, smode_win, push_bytes, push_bytes);
+                    }
+
+                    bool ready = false;
+                    for (uint32_t tries = 0u; tries < V41_MTE_POLL_LIMIT; ++tries) {
+                        if (tp_rank > 0u) {
+                            asc_copy_gm2ub_align(
+                                recv_pkts_ub,
+                                reinterpret_cast<__gm__ uint8_t*>(windows[tp_rank] + lane_base),
+                                tp_rank, push_bytes, 0, 0, false, lmode_win, sent::kSliceBytes, push_bytes);
+                        }
+                        if (tp_rank < 7u) {
+                            asc_copy_gm2ub_align(
+                                recv_pkts_ub + (tp_rank + 1u) * push_bytes,
+                                reinterpret_cast<__gm__ uint8_t*>(
+                                    windows[tp_rank] + lane_base + (tp_rank + 1u) * sent::kSliceWords),
+                                7u - tp_rank, push_bytes, 0, 0, false, lmode_win, sent::kSliceBytes, push_bytes);
+                        }
+                        asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID1);
+                        asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID1);
+                        dsv41_sent::check_max_u16_fp32_vf(
+                            verdict, reinterpret_cast<__ubuf__ uint32_t*>(recv_pkts_ub), total_vecs);
+                        asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID1);
+                        asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID1);
+                        if (verdict[0] < 0x3F80FFFFu) {
+                            ready = true;
+                            break;
+                        }
+                        asc_sync_notify(PIPE_S, PIPE_MTE2, EVENT_ID1);
+                        asc_sync_wait(PIPE_S, PIPE_MTE2, EVENT_ID1);
+                    }
+                    if (!ready) {
+                        status = 0x7fc00500U;
+                    }
+                }
+
+                if (status) {
+                    asc_sync_pipe(PIPE_ALL);
+                    asc_store_dev(self, (status == orig_status) ? old : epoch);
+                    asc_store_dev(self + 1u, status);
+                    asc_sync_data_barrier(mem_dsb_t::DSB_DDR);
+                    asc_sync_pipe(PIPE_ALL);
+                    asc_set_ctrl(saved_ctrl);
+                } else {
+                    // Advance self epoch + overlap local 0xFFFF re-arm with global Top-K unpack & merge!
+                    asc_store_dev(self, epoch);
+                    for (uint32_t p = 0u; p < 8u; ++p) {
+                        if (p == tp_rank) continue;
+                        asc_copy_ub2gm_align(
+                            reinterpret_cast<__gm__ uint16_t*>(windows[tp_rank] + lane_base + p * sent::kSliceWords),
+                            ffff_ub, 1u, push_bytes, smode_win, push_bytes, push_bytes);
+                    }
+
+                    // Step C: Exact global Top-512 merge across ranks 0..7 in [83200..118528).
+                    auto* m_sc_ub  = reinterpret_cast<__ubuf__ uint16_t*>(ub + 83200u);   // 8,192 B (4096 x 2)
+                    auto* m_idx_ub = reinterpret_cast<__ubuf__ int32_t*>(ub + 91392u);    // 16,384 B (4096 x 4)
+                    auto* m_pos_ub = reinterpret_cast<__ubuf__ uint16_t*>(ub + 107776u);  // 8,704 B
+                    auto* m_out_ub = reinterpret_cast<__ubuf__ int32_t*>(ub + 116480u);   // 2,048 B
+
+                    asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID5);
+                    asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID5);
+                    uint32_t g_tot = 0u;
+                    bool used_scalar_m = false;
+                    for (uint32_t r = 0u; r < 8u; ++r) {
+                        auto* rpkt = recv_pkts_ub + r * push_bytes;
+                        const uint32_t rc = reinterpret_cast<__ubuf__ uint32_t*>(rpkt)[0];
+                        if (rc == 0u) continue;
+                        auto* rsc = reinterpret_cast<__ubuf__ uint16_t*>(rpkt + sent::kPktScOff);
+                        auto* rix = reinterpret_cast<__ubuf__ uint32_t*>(rpkt + sent::kPktIdxOff);
+                        if (rc == 512u && (g_tot & 127u) == 0u) {
+                            vf_copy_u16_512(m_sc_ub + g_tot, rsc);
+                            vf_decode_15b_u32_512(m_idx_ub + g_tot, rix);
+                        } else {
+                            if (!used_scalar_m && g_tot > 0u) {
+                                asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID5);
+                                asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID5);
+                            }
+                            used_scalar_m = true;
+                            for (uint32_t j = 0u; j < rc; ++j) {
+                                const uint32_t w = rix[j];
+                                m_sc_ub[g_tot + j] = rsc[j];
+                                m_idx_ub[g_tot + j] = static_cast<int32_t>((w & 0x7FFFu) | ((w >> 16) << 15));
+                            }
+                        }
+                        g_tot += rc;
+                    }
+                    if (used_scalar_m) {
+                        asc_sync_notify(PIPE_S, PIPE_V, EVENT_ID5);
+                        asc_sync_wait(PIPE_S, PIPE_V, EVENT_ID5);
+                    } else {
+                        asc_sync_pipe(PIPE_V);
+                    }
+
+                    if (g_tot <= topk) {
+                        vf_copy_i32_pad_neg1(m_out_ub, m_idx_ub, g_tot, topk);
+                    } else {
+                        vf_radix_topk_u16<false>(m_pos_ub, nullptr, m_sc_ub, g_tot, topk);
+                        asc_sync_pipe(PIPE_V);
+                        vf_gather_i32_by_u16(m_out_ub, m_idx_ub, m_pos_ub, topk);
+                        if (topk < kTopKMax) {
+                            asc_sync_pipe(PIPE_V);
+                            vf_copy_i32_pad_neg1(m_out_ub, m_out_ub, topk, kTopKMax);
+                        }
+                        asc_sync_pipe(PIPE_V);
+                        vf_bitonic_sort_u32_512(m_out_ub);
+                    }
+                    // Drain remote PUSH + local 0xFFFF re-arm BEFORE restoring CTRL[49]=1!
+                    asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID3);
+                    asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID3);
+                    asc_set_ctrl(saved_ctrl);
+                    asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                    asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                    asc_copy_ub2gm_align(
+                        out_indices_gm + static_cast<uint64_t>(t) * topk, m_out_ub, topk * 4u);
+
+                    // Step D: If candidate blocks needed, assemble global bmax directly from recv_pkts_ub!
+                    if (need_bmax_comm) {
+                        asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID2);
+                        asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID2);
+                        // UB [83200..162304) = 158.5 KiB <= 192 KiB; recv_pkts_ub [9216..74752) intact!
+                        auto* s2_bmax_ub     = reinterpret_cast<__ubuf__ uint16_t*>(ub + 83200u);   // 35,328 B
+                        auto* s2_bpos_ub     = reinterpret_cast<__ubuf__ uint16_t*>(ub + 118528u);  // 35,328 B
+                        auto* s2_cand_out_ub = reinterpret_cast<__ubuf__ int32_t*>(ub + 153856u);   // 8,192 B
+                        auto* s2_cand_len_ub = reinterpret_cast<__ubuf__ int32_t*>(ub + 162048u);   // 256 B
+
+                        uint32_t b_tot = 0u;
+                        bool b_used_scalar = false;
+                        for (uint32_t r = 0u; r < 8u; ++r) {
+                            auto* rpkt = recv_pkts_ub + r * push_bytes;
+                            const uint32_t rb = reinterpret_cast<__ubuf__ uint32_t*>(rpkt)[1];
+                            if (rb == 0u) continue;
+                            auto* rbmax = reinterpret_cast<__ubuf__ uint16_t*>(rpkt + sent::kPktBmaxOff);
+                            const uint32_t rb_al = rb & ~15u;
+                            if (rb_al > 0u && (b_tot & 15u) == 0u) {
+                                asc_copy_ub2ub(s2_bmax_ub + b_tot, rbmax, rb_al * 2u);
+                            }
+                            const uint32_t sc_beg = ((b_tot & 15u) == 0u) ? rb_al : 0u;
+                            if (sc_beg < rb) {
+                                if (!b_used_scalar) {
+                                    asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID5);
+                                    asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID5);
+                                    b_used_scalar = true;
+                                }
+                                for (uint32_t j = sc_beg; j < rb; ++j) {
+                                    s2_bmax_ub[b_tot + j] = rbmax[j];
+                                }
+                            }
+                            b_tot += rb;
+                        }
+                        if (!b_used_scalar) {
+                            asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID5);
+                            asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID5);
+                        }
+                        s2_bmax_ub[(eff_t - 1u) / kCandBlockSize] = uint16_t(0xFF80u);
+                        asc_sync_notify(PIPE_S, PIPE_V, EVENT_ID2);
+                        asc_sync_wait(PIPE_S, PIPE_V, EVENT_ID2);
+
+                        vf_radix_topk_u16<false>(s2_bpos_ub, nullptr, s2_bmax_ub, num_blks_t, cand_topk_blocks);
+                        asc_sync_pipe(PIPE_V);
+                        vf_widen_u16_to_i32(s2_cand_out_ub, s2_bpos_ub, cand_topk_blocks);
+                        asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID2);
+                        asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID2);
+                        asc_copy_ub2gm_align(
+                            out_cand_indices_gm + static_cast<uint64_t>(t) * cand_topk_blocks,
+                            s2_cand_out_ub, cand_topk_blocks * 4u);
+
+                        if (pid == 0u) {
+                            for (uint32_t ti_tok = 0u; ti_tok < T; ++ti_tok) {
+                                uint32_t tb = 0u, tr = 0u;
+                                for (uint32_t b = 0u; b < bs; ++b) {
+                                    const uint32_t qb = static_cast<uint32_t>(cu_q_ub[b]);
+                                    const uint32_t qe = static_cast<uint32_t>(cu_q_ub[b + 1u]);
+                                    if (ti_tok >= qb && ti_tok < qe) {
+                                        tb = b;
+                                        tr = ti_tok - qb;
+                                        break;
+                                    }
+                                }
+                                const uint32_t ef = get_eff(ti_tok, tr, tb);
+                                uint32_t nb = (ef + kCandBlockSize - 1u) / kCandBlockSize;
+                                if (nb > kMaxCandBlocks) nb = kMaxCandBlocks;
+                                if (nb > cand_topk_blocks) nb = cand_topk_blocks;
+                                s2_cand_len_ub[ti_tok] = static_cast<int32_t>(nb);
+                            }
+                            asc_sync_notify(PIPE_S, PIPE_MTE3, EVENT_ID3);
+                            asc_sync_wait(PIPE_S, PIPE_MTE3, EVENT_ID3);
+                            asc_copy_ub2gm_align(out_cand_lengths_gm, s2_cand_len_ub, T * 4u);
+                        }
+                        s8_bmax_done = true;
+                    }
+                }
             }
-            asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
-            asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
-            asc_copy_ub2gm_align(
-                out_indices_gm + static_cast<uint64_t>(t) * topk, s2_out_ub, topk * 4u);
         }
 
         // Stage 2b (optional candidate blocks Top-2048; reuses UB from offset 1024 B!).
-        if (emit_candidates != 0u) {
+        if (emit_candidates != 0u && !s8_bmax_done) {
             asc_sync_notify(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
             asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID1);
             asc_sync_wait(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);

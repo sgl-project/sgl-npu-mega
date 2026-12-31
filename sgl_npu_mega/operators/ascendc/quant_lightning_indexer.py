@@ -21,6 +21,8 @@ QUANT_LIGHTNING_INDEXER_DEFAULT_TOPK = 512
 QUANT_LIGHTNING_INDEXER_CAND_BLOCK_SIZE = 8
 QUANT_LIGHTNING_INDEXER_DEFAULT_CAND_TOPK_BLOCKS = 2048
 QUANT_LIGHTNING_INDEXER_PARAMS_LEN = 16
+QUANT_LIGHTNING_INDEXER_TP8_PARAMS_LEN = 32
+QUANT_LIGHTNING_INDEXER_DEFAULT_S8_MIN_TILES = 32
 # Exact recyclable workspace size matching quant_lightning_indexer_kernel.h (~5.73 MiB).
 QUANT_LIGHTNING_INDEXER_WORKSPACE_BYTES = 6_010_880
 
@@ -39,7 +41,7 @@ QUANT_LIGHTNING_INDEXER_INPUT_NAMES = (
 )
 
 
-def pack_quant_lightning_indexer_params_list(  # pylint: disable=too-many-arguments
+def pack_quant_lightning_indexer_params_list(  # pylint: disable=too-many-arguments,too-many-locals
     *,
     t: int,
     bs: int,
@@ -51,8 +53,12 @@ def pack_quant_lightning_indexer_params_list(  # pylint: disable=too-many-argume
     cand_block_size: int = QUANT_LIGHTNING_INDEXER_CAND_BLOCK_SIZE,
     cand_topk_blocks: int = QUANT_LIGHTNING_INDEXER_DEFAULT_CAND_TOPK_BLOCKS,
     use_positions: bool = True,
+    tp_rank: int = 0,
+    tp_world: int = 1,
+    s8_min_tiles: int = QUANT_LIGHTNING_INDEXER_DEFAULT_S8_MIN_TILES,
+    windows: Any = None,
 ) -> list[int]:
-    """Build 16-element INT32 runtime parameter list for ``dsv41_quant_lightning_indexer``."""
+    """Build 16-element (or 32-element TP8 S/8) INT32 parameter list for ``dsv41_quant_lightning_indexer``."""
     if not 1 <= int(t) <= QUANT_LIGHTNING_INDEXER_MAX_T:
         raise ValueError(f"t={t} out of supported [1, {QUANT_LIGHTNING_INDEXER_MAX_T}] range")
     if not 1 <= int(bs) <= QUANT_LIGHTNING_INDEXER_MAX_BS:
@@ -78,7 +84,14 @@ def pack_quant_lightning_indexer_params_list(  # pylint: disable=too-many-argume
         )
     if int(max_idx_pages) <= 0:
         raise ValueError(f"max_idx_pages={max_idx_pages} must be positive")
-    return [
+    tp_world_i, tp_rank_i = int(tp_world), int(tp_rank)
+    if tp_world_i not in (1, 8):
+        raise ValueError(f"tp_world={tp_world} must be 1 or 8")
+    if not 0 <= tp_rank_i < tp_world_i:
+        raise ValueError(f"tp_rank={tp_rank} out of [0, {tp_world_i})")
+    if tp_world_i == 8 and (windows is None or len(windows) != 8):
+        raise ValueError("tp_world=8 requires an 8-element windows sequence")
+    out = [
         int(t),
         int(bs),
         int(max_pages),
@@ -89,8 +102,19 @@ def pack_quant_lightning_indexer_params_list(  # pylint: disable=too-many-argume
         int(cand_topk_blocks),
         1 if use_positions else 0,
         int(max_idx_pages),
-        0, 0, 0, 0, 0, 0,
+        tp_rank_i,
+        tp_world_i,
+        int(s8_min_tiles),
+        0, 0, 0,
     ]
+    if tp_world_i == 8:
+        for w in windows:
+            u = int(w) & 0xFFFFFFFFFFFFFFFF
+            lo = u & 0xFFFFFFFF
+            hi = (u >> 32) & 0xFFFFFFFF
+            out.append(lo - 0x100000000 if lo >= 0x80000000 else lo)
+            out.append(hi - 0x100000000 if hi >= 0x80000000 else hi)
+    return out
 
 
 def make_quant_lightning_indexer_params(*, device: Any = None, **kwargs: Any):

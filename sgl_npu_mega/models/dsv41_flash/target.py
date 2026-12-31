@@ -1800,6 +1800,13 @@ class Dsv41TargetRuntime:
         indexer_pools: dict[int, tuple[Any, Any, Any]] = {}
         sparse_indexer_pools: dict[int, tuple[Any, Any, Any]] = {}
         swa_loc_i64 = swa_loc.dtype == torch.int64
+        use_qli_s8 = bool(
+            getattr(self.reducer, "has_sent", False)
+            and env_flag("SGLANG_NPU_DSV41_QLI_TP8_S8", default=True)
+        )
+        qli_tp_kwargs = (
+            {"tp_rank": rank, "tp_world": WORLD, "windows": windows} if use_qli_s8 else {}
+        )
 
         for lid in tvn.TARGET_INDEX_SOURCE_LAYERS:
             pa = self.pa_attn_layers[lid]
@@ -1898,6 +1905,7 @@ class Dsv41TargetRuntime:
                         t=t, bs=bs, max_pages=max_pages, cmp_ratio=2, max_idx_pages=max_idx_pages,
                         topk=index_topk, emit_candidates=False, cand_block_size=cand_block,
                         cand_topk_blocks=cand_topk_blocks, use_positions=False, device=self.device,
+                        **qli_tp_kwargs,
                     )
                     indexer_pools[lid] = (idx_k_2d, idx_sc_2d, indexer_p)
                     keep_refs.extend((wgate, state_cache, cmp_params, lrk_d, indexer_p))
@@ -1918,6 +1926,7 @@ class Dsv41TargetRuntime:
                         t=t, bs=bs, max_pages=max_pages, cmp_ratio=1, max_idx_pages=max_idx_pages,
                         topk=index_topk, emit_candidates=True, cand_block_size=cand_block,
                         cand_topk_blocks=cand_topk_blocks, use_positions=True, device=self.device,
+                        **qli_tp_kwargs,
                     )
                     indexer_pools[lid] = (idx_k_2d, idx_sc_2d, indexer_p)
                     keep_refs.extend((dummy_sc, cmp_params, lrk_d, indexer_p))

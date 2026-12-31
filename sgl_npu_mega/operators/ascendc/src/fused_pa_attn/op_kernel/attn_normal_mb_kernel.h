@@ -2662,8 +2662,8 @@ __aicore__ inline void aiv_stage8a_preload_st8b_meta(
     const unsigned my_beg  = pid * q_base + ((pid < q_rem) ? pid : q_rem);
     if (my_cnt == 0u) return;
 
-    const unsigned post_off = (T <= 24u) ? 106496u : 40960u;
-    const unsigned h_off    = (T <= 24u) ? 114688u : 49152u;
+    const unsigned post_off = (T <= 24u) ? 94208u  : 40960u;
+    const unsigned h_off    = (T <= 24u) ? 102400u : 49152u;
     __ubuf__ float* post_all   = reinterpret_cast<__ubuf__ float*>(ub + post_off);
     __ubuf__ float* comb_all   = post_all + 256u;
     __ubuf__ float* pre_all    = comb_all + 1024u;
@@ -3613,19 +3613,16 @@ __aicore__ __attribute__((noinline)) void aiv_stage8b_fused_mte64_expand_mb(
     if (my_cnt > 0u) {
         asc_copy_gm2ub_align(my_ub, out_bf16 + static_cast<uint64_t>(my_beg) * QCols,
                              my_cnt * QCols * sizeof(bfloat16_t));
-        if (T <= 24u) {
-            asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
-            asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        } else {
-            asc_sync_notify(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
-            asc_sync_wait(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
-        }
+        asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
     }
 
-    // UB layout (1-RTT A2A for rows <= 24: [0..10K) my_ub, [16K..98K) A2A, [104K..110K) post+comb+pre, [112K..132K) h_all, [144K..170K) dst[2]):
-    const unsigned post_off = (T <= 24u) ? 106496u : 40960u;
-    const unsigned h_off    = (T <= 24u) ? 114688u : 49152u;
-    const unsigned out_off  = (T <= 24u) ? 147456u : 98304u;
+    // UB layout:
+    //   T <= 24: [0..10K) my_ub, [16K..91.25K) 1-Hop sentinel scratch, [92K..98.25K) post+comb+pre, [100K..120K) h_all, [124K..149K) dst[2]
+    //   T >  24: [0..10K) my_ub, [16K..28.75K) 2-Hop RS+AG sentinel scratch, [40K..46.25K) post+comb+pre, [48K..88K) h_all, [96K..121K) dst[2]
+    const unsigned post_off = (T <= 24u) ? 94208u  : 40960u;
+    const unsigned h_off    = (T <= 24u) ? 102400u : 49152u;
+    const unsigned out_off  = (T <= 24u) ? 126976u : 98304u;
     __ubuf__ float* post_all   = reinterpret_cast<__ubuf__ float*>(ub + post_off);     // 1,024 B
     __ubuf__ float* comb_all   = post_all + 256u;                                      // 4,096 B
     __ubuf__ float* pre_all    = comb_all + 1024u;                                     // 1,024 B

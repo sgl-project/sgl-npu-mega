@@ -926,6 +926,13 @@ class Dsv41DirectReduce:
             self.has_mb64 = bool(has_mb64_fn())
         else:
             self.has_mb64 = False
+        has_sent_fn = getattr(self.moe_lib, "v41_has_sent", None)
+        if has_sent_fn is not None:
+            has_sent_fn.argtypes = []
+            has_sent_fn.restype = ct.c_int
+            self.has_sent = bool(has_sent_fn())
+        else:
+            self.has_sent = False
 
     def windows(self) -> tuple[int, Any]:
         return self.rank, self._win_arr

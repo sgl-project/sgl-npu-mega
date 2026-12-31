@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "moe_tiling.h"
+#include "mte_sentinel_common.h"
 #include "../op_kernel/moe_kernel.h"
 
 #define MEGA_TP8_V22_LAUNCH(BlockDim, WithComm, Exact7Slot, BF16Wire, w0, w1, w2, w3, w4, w5, w6, w7) \
@@ -62,6 +63,7 @@ struct Context {
     uint64_t min_window_bytes = 0;
     bool has_all64 = false;
     bool has_mb64 = false;
+    bool has_sent = false;
 };
 Context g_ctx;
 
@@ -105,6 +107,21 @@ int checkFlags64(uint32_t base_words, const char* tag) {
     return 0;
 }
 
+int checkSelfSent(uint32_t base_words, uint32_t lanes, const char* tag) {
+    uint32_t self_tbl[1024u];
+    const void* src = static_cast<const uint32_t*>(g_ctx.windows[g_ctx.rank]) + base_words;
+    CHECK(aclrtMemcpy(self_tbl, sizeof(self_tbl), src, sizeof(self_tbl), ACL_MEMCPY_DEVICE_TO_HOST));
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+        const uint32_t* p = self_tbl + lane * 8u;
+        if (p[1] != 0) {
+            std::fprintf(stderr, "v41 mega_tp8_tp8 %s timeout rank=%u lane=%u epoch=%u status=0x%08x\n",
+                         tag, g_ctx.rank, lane, p[0], p[1]);
+            return -11;
+        }
+    }
+    return 0;
+}
+
 int checkStream() {
     CHECK(aclrtSynchronizeStream(g_ctx.stream));
     uint32_t flags[kFlags];
@@ -123,6 +140,18 @@ int checkStream() {
         if (rc_rs != 0) return rc_rs;
         const int rc_fast = checkFlags64(kBaseWordsFast64, "fast64");
         if (rc_fast != 0) return rc_fast;
+    }
+    if (g_ctx.has_sent) {
+        int rc = checkSelfSent(dsv41_sent::sb_attn::kBaseWords, dsv41_sent::sb_attn::kLanes, "sent_sb_attn");
+        if (rc != 0) return rc;
+        rc = checkSelfSent(dsv41_sent::sb_moe::kBaseWords, dsv41_sent::sb_moe::kLanes, "sent_sb_moe");
+        if (rc != 0) return rc;
+        rc = checkSelfSent(dsv41_sent::mb64::kBaseWords, dsv41_sent::mb64::kLanes, "sent_mb64");
+        if (rc != 0) return rc;
+        rc = checkSelfSent(dsv41_sent::mb64_rsag::kBaseWords, dsv41_sent::mb64_rsag::kLanes, "sent_mb64_rsag");
+        if (rc != 0) return rc;
+        rc = checkSelfSent(dsv41_sent::qli_s8::kBaseWords, dsv41_sent::qli_s8::kLanes, "sent_qli_s8");
+        if (rc != 0) return rc;
     }
     return 0;
 }
@@ -161,6 +190,33 @@ extern "C" int v41_init(void* comm, int rank, int world, void* stream) {
         void* mb64_flags = static_cast<uint32_t*>(next.windows[rank]) + kMb64BaseWords;
         CHECK(aclrtMemsetAsync(mb64_flags, bytes - kMb64BaseWords * sizeof(uint32_t),
                                0, kMb64FlagsWords * sizeof(uint32_t), stream));
+    }
+    if (bytes >= dsv41_sent::kSentEndBytes) {
+        auto init_sent_domain = [&](uint32_t base_w, uint32_t self_w, uint32_t pay_w) -> int {
+            auto* win_u32 = static_cast<uint32_t*>(next.windows[rank]);
+            CHECK(aclrtMemsetAsync(win_u32 + base_w,
+                                   bytes - uint64_t(base_w) * sizeof(uint32_t),
+                                   0, uint64_t(self_w) * sizeof(uint32_t), stream));
+            CHECK(aclrtMemsetAsync(win_u32 + base_w + self_w,
+                                   bytes - uint64_t(base_w + self_w) * sizeof(uint32_t),
+                                   0xFF, uint64_t(pay_w) * sizeof(uint32_t), stream));
+            return 0;
+        };
+        CHECK(init_sent_domain(dsv41_sent::sb_attn::kBaseWords,
+                               dsv41_sent::sb_attn::kSelfWords,
+                               dsv41_sent::sb_attn::kPayloadWords));
+        CHECK(init_sent_domain(dsv41_sent::sb_moe::kBaseWords,
+                               dsv41_sent::sb_moe::kSelfWords,
+                               dsv41_sent::sb_moe::kPayloadWords));
+        CHECK(init_sent_domain(dsv41_sent::mb64::kBaseWords,
+                               dsv41_sent::mb64::kSelfWords,
+                               dsv41_sent::mb64::kPayloadWords));
+        CHECK(init_sent_domain(dsv41_sent::mb64_rsag::kBaseWords,
+                               dsv41_sent::mb64_rsag::kSelfWords,
+                               dsv41_sent::mb64_rsag::kPayloadWords));
+        CHECK(init_sent_domain(dsv41_sent::qli_s8::kBaseWords,
+                               dsv41_sent::qli_s8::kSelfWords,
+                               dsv41_sent::qli_s8::kPayloadWords));
     }
     CHECK(aclrtSynchronizeStream(stream));
 
@@ -206,6 +262,12 @@ extern "C" int v41_init(void* comm, int rank, int world, void* stream) {
     }
     next.has_all64 = (next.min_window_bytes >= kEndBytesAll64);
     next.has_mb64  = (next.min_window_bytes >= kMb64EndBytes);
+    next.has_sent  = (next.min_window_bytes >= dsv41_sent::kSentEndBytes);
+    if (!next.has_sent && next.rank == 0u) {
+        std::fprintf(stderr, "v41 mega_tp8_tp8 WARNING: HCCL window %.2f MiB < %.2f MiB required for sentinel domains\n",
+                     double(next.min_window_bytes) / (1024.0 * 1024.0),
+                     double(dsv41_sent::kSentEndBytes) / (1024.0 * 1024.0));
+    }
     g_ctx = next;
     return 0;
 }
@@ -213,6 +275,11 @@ extern "C" int v41_init(void* comm, int rank, int world, void* stream) {
 extern "C" int v41_has_mb64() {
     std::lock_guard<std::mutex> guard(g_lock);
     return (g_ctx.comm && g_ctx.has_mb64) ? 1 : 0;
+}
+
+extern "C" int v41_has_sent() {
+    std::lock_guard<std::mutex> guard(g_lock);
+    return (g_ctx.comm && g_ctx.has_sent) ? 1 : 0;
 }
 
 extern "C" int project_ffn_tp8_bf16(void** ptr, unsigned rows, unsigned rank,

@@ -420,7 +420,10 @@ __aicore__ inline void mx_hc_sink_mix(__gm__ float* tmp, __gm__ float* base,
     asc_copy_ub2gm_align(next + token * 4, out, 16);
     asc_copy_ub2gm_align(post + token * 4, out + 64, 16);
     asc_copy_ub2gm_align(comb + token * 16, out + 128, 64);
-    asc_sync_pipe(PIPE_ALL);
+    asc_sync_notify(PIPE_MTE3, PIPE_MTE2, EVENT_ID3);
+    asc_sync_wait(PIPE_MTE3, PIPE_MTE2, EVENT_ID3);
+    asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID3);
+    asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID3);
 #else
     asc_copy_gm2ub_align(parts, tmp + token * 1280, 2048);
     asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID4);

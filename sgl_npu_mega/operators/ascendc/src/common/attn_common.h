@@ -3,6 +3,7 @@
 #pragma once
 
 #include "simd_common.h"
+#include "mte_sentinel_common.h"
 
 #ifndef V41_MTE_POLL_LIMIT
 #define V41_MTE_POLL_LIMIT 8388608
@@ -32,19 +33,25 @@ static_assert((kSliceBf16 * 2u) % 32u == 0u, "BF16 slice must be 32B aligned");
 __simd_vf__ inline void ag_pack_fp32_to_bf16(
         __ubuf__ bfloat16_t* dst_bf16, __ubuf__ float* src_fp32, unsigned n) {
     vector_bool all = asc_create_mask_b32(PAT_ALL);
+    vector_uint32_t mask16 = asc_duplicate_scalar(0xFFFFu, all);
+    vector_uint32_t repl16 = asc_duplicate_scalar(0x7FFFu, all);
     const uint16_t vecs = static_cast<uint16_t>(n >> 6);
     for (uint16_t i = 0; i < vecs; ++i) {
         const unsigned off = 64u * i;
         vector_float v = asc_loadalign(src_fp32 + off);
         vector_bfloat16_t bf = asc_float2bfloat16_rn(v, all, ASC_POSITION_EVEN);
-        asc_storealign_pack((__ubuf__ uint32_t*)(dst_bf16 + off),
-                            reinterpret_cast<vector_uint32_t&>(bf), all);
+        vector_uint32_t u = reinterpret_cast<vector_uint32_t&>(bf);
+        vector_uint32_t lo = asc_and(u, mask16, all);
+        u = asc_select(repl16, u, asc_eq(reinterpret_cast<vector_int32_t&>(lo),
+                                         reinterpret_cast<vector_int32_t&>(mask16), all));
+        asc_storealign_pack((__ubuf__ uint32_t*)(dst_bf16 + off), u, all);
     }
 }
 
 // Deterministic 0..7 FP32 accumulation (bit-identical to reference BF16-wire reduction).
 __simd_vf__ inline void ag_sum8_bf16_to_fp32(
-        __ubuf__ float* dst_fp32, __ubuf__ bfloat16_t* peers_bf16, unsigned n) {
+        __ubuf__ float* dst_fp32, __ubuf__ bfloat16_t* peers_bf16,
+        unsigned n, unsigned peer_stride_bf16) {
     vector_bool all = asc_create_mask_b32(PAT_ALL);
     const uint16_t vecs = static_cast<uint16_t>(n >> 6);
     for (uint16_t i = 0; i < vecs; ++i) {
@@ -54,42 +61,69 @@ __simd_vf__ inline void ag_sum8_bf16_to_fp32(
         #pragma unroll
         for (uint16_t s = 1; s < 8; ++s) {
             vector_float v = asc_bfloat162float(
-                asc_loadalign_unpack(peers_bf16 + s * n + off), all, ASC_POSITION_EVEN);
+                asc_loadalign_unpack(peers_bf16 + static_cast<unsigned>(s) * peer_stride_bf16 + off),
+                all, ASC_POSITION_EVEN);
             acc = asc_add(acc, v, all);
         }
         asc_storealign(dst_fp32 + off, acc, all);
     }
 }
 
-// Cube-preloaded, outbound/inbound-overlapped, ring-staggered 1-RTT BF16-wire MTE AllReduce.
+// 1-Hop RING=4 0xFFFF Data-In-Band Sentinel BF16 Direct PUSH AllReduce (16 AIV lanes).
+// Eliminates local GM bounce, 7 remote doorbells, and 7 remote pulls; overlaps local 0xFFFF
+// re-arm (PIPE_MTE3) with FP32 sum8 reduction (PIPE_V) and avoids local DSB_DDR on hot path.
 __aicore__ inline void ag_mte_pull_1rtt_fastpoll(
         __gm__ float* io, unsigned rows, unsigned rank,
         __gm__ uint32_t** windows, unsigned lane, uint16_t wait_flag) {
-    constexpr unsigned ColsPerLane = kRow / kLanes; // 320 cols
+    namespace sent = dsv41_sent::sb_attn;
+    constexpr unsigned ColsPerLane = kRow / sent::kLanes; // 320 cols
+    constexpr unsigned kMaxStrideBf16 = 1920u;            // 6 * 320 = 1,920 BF16 = 3,840 B (15 x 256 B)
+    constexpr auto lmode_win = asc_load_l2_cache_mode::NOTALLOC_CLEAN;
+    constexpr auto smode_win = asc_store_l2_cache_mode::NOTALLOC_CLEAN;
+
     const unsigned n = rows * ColsPerLane;
-    const unsigned base = lane * (2u * kTableWords);
-    __gm__ uint32_t* self = windows[rank] + base + rank * kSlotWords;
+    const unsigned n_bytes = n * 2u;
+    const bool contig_slots = (n_bytes == sent::kSliceBytes);
+    const unsigned stride_bf16 = (n + 127u) & ~127u;
+    const unsigned stride_bytes = stride_bf16 * 2u;
+    const uint16_t slice_vecs128 = static_cast<uint16_t>(stride_bf16 >> 7);
+    const uint16_t total_vecs128 = static_cast<uint16_t>(slice_vecs128 * 8u);
 
-    __ubuf__ bfloat16_t* peers_bf16 = (__ubuf__ bfloat16_t*)asc_get_phy_buf_addr(0);
-    __ubuf__ float* work_fp32 = (__ubuf__ float*)(peers_bf16 + kWorld * kSliceBf16);
-    __ubuf__ uint32_t* seen = (__ubuf__ uint32_t*)(work_fp32 + kSliceBf16);
-    __ubuf__ uint32_t* stamp = seen + kTableWords;
+    unsigned rot7 = lane;
+    while (rot7 >= 7u) rot7 -= 7u;
 
-    asc_copy_gm2ub_align(seen, self, 32u);
-    asc_sync_pipe(PIPE_ALL);
+    __gm__ uint32_t* self = windows[rank] + sent::kBaseWords + lane * 8u;
+
+    // Compact 64.5 KiB UB layout (all vector buffers 256B-aligned):
+    //   peers_bf16: [0 .. 30,720)      (8 x <= 3,840 B)
+    //   ffff_ub:    [30,720 .. 57,600) (7 x 3,840 B = 26,880 B for 2-DMA contiguous bulk re-arm!)
+    //   work_fp32:  [57,856 .. 65,536) (<= 1,920 x 4 B)
+    //   verdict:    [65,536 .. 65,792) (256 B)
+    __ubuf__ uint8_t*    base       = (__ubuf__ uint8_t*)asc_get_phy_buf_addr(0u);
+    __ubuf__ bfloat16_t* peers_bf16 = (__ubuf__ bfloat16_t*)(base + 0u);
+    __ubuf__ uint16_t*   ffff_ub    = (__ubuf__ uint16_t*)(base + dsv41_sent::kWorld * kMaxStrideBf16 * 2u);
+    __ubuf__ float*      work_fp32  = (__ubuf__ float*)(base + 57856u);
+    __ubuf__ uint32_t*   verdict    = (__ubuf__ uint32_t*)(base + 65536u);
+
+    // Hidden behind AIC WO_B Cube before wait_flag: zero peers_bf16 (only needed when n_bytes != stride_bytes)
+    // and pre-fill ffff_ub (7*slice for 2-DMA bulk re-arm at rows==6, else 1*slice) for post-poll re-arm.
+    if (!contig_slots) {
+        dsv41_sent::zero_u8_256_vf(reinterpret_cast<__ubuf__ uint8_t*>(peers_bf16), total_vecs128);
+    }
+    dsv41_sent::fill_ffff_u16_vf(ffff_ub, contig_slots ? uint16_t(7u * 15u) : slice_vecs128);
+    asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID3);
+    asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID3);
+    asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID3);
+    asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID3);
 
     const uint64_t saved_ctrl = asc_get_ctrl();
-    asc_set_ctrl(saved_ctrl & ~(1ULL << 49));
-    const unsigned old = seen[0];
-    unsigned status = seen[1];
+    const unsigned old = asc_load_dev(self);
+    const unsigned orig_status = asc_load_dev(self + 1u);
+    unsigned status = orig_status;
     const unsigned epoch = status ? old : (old + 1u);
-    const unsigned bank = epoch & 1u;
-    const unsigned inbox = base + bank * kTableWords;
-    const unsigned offset = kFlagsWords + (bank * kLanes + lane) * kSliceWords;
-
-    stamp[0] = epoch;
-    for (unsigned j = 1u; j < kSlotWords; ++j) stamp[j] = 0u;
-    AG_FENCE(PIPE_S, PIPE_MTE3);
+    const unsigned slot  = epoch & (dsv41_sent::kRing - 1u);
+    const unsigned lane_base   = sent::kPayloadBase + slot * sent::kBankWords + lane * sent::kLaneWords;
+    const unsigned my_push_off = lane_base + rank * sent::kSliceWords;
 
     asc_sync_intra_wait(PIPE_S, wait_flag);
 
@@ -97,74 +131,110 @@ __aicore__ inline void ag_mte_pull_1rtt_fastpoll(
                          asc_load_l2_cache_mode::NORMAL_LAST_VICTIM, kRow * 4u, ColsPerLane * 4u);
     asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
     asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    ag_pack_fp32_to_bf16(peers_bf16 + rank * n, work_fp32, n);
+    __ubuf__ bfloat16_t* my_slot = peers_bf16 + rank * stride_bf16;
+    ag_pack_fp32_to_bf16(my_slot, work_fp32, n);
+    asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
 
+    asc_set_ctrl(saved_ctrl & ~(1ULL << 49));
     if (!status) {
-        asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        asc_copy_ub2gm_align((__gm__ bfloat16_t*)(windows[rank] + offset),
-                             peers_bf16 + rank * n, n * 2u);
-        AG_FENCE(PIPE_MTE3, PIPE_S);
-        AG_FENCE(PIPE_S, PIPE_MTE3);
-
-        for (unsigned k = 0u; k < kWorld - 1u; ++k) {
-            const unsigned dst = (rank + 1u + k) & 7u;
-            asc_copy_ub2gm_align(windows[dst] + inbox + rank * kSlotWords, stamp, 32u);
+        // 1-Hop Staggered Direct PUSH into all 7 remote peers' RING=4 sentinel slots!
+        unsigned idx7 = rot7;
+        for (unsigned k = 0u, k_lim = 7u - (rank >> 3); k < k_lim; ++k) {
+            const unsigned dst = (rank + 1u + idx7) & 7u;
+            idx7 = (idx7 == 6u) ? 0u : (idx7 + 1u);
+            asc_copy_ub2gm_align(reinterpret_cast<__gm__ bfloat16_t*>(windows[dst] + my_push_off),
+                                 my_slot, 1u, n_bytes, smode_win, n_bytes, n_bytes);
         }
 
-        unsigned pulled_mask = (1u << rank);
+        // 2-DMA local poll (100% contiguous burst_count=1 at rows==6, strided for rows<6) + FP32 0xFFFF check!
+        bool ready = false;
         for (unsigned tries = 0u; tries < V41_MTE_POLL_LIMIT; ++tries) {
-            asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(seen),
-                                 reinterpret_cast<__gm__ uint8_t*>(windows[rank] + inbox),
-                                 1, kTableWords * 4u, 0, 0, false,
-                                 asc_load_l2_cache_mode::NOTALLOC_KEEP, kTableWords * 4u, kTableWords * 4u);
-            AG_FENCE(PIPE_MTE2, PIPE_S);
-            unsigned pending = (~pulled_mask) & 0xFFu;
-            unsigned newly_ready = 0u;
-            while (pending) {
-                const unsigned s = static_cast<unsigned>(__builtin_ctz(pending));
-                pending &= pending - 1u;
-                if (seen[s * kSlotWords] == epoch) newly_ready |= (1u << s);
-            }
-            if (newly_ready) {
-                pulled_mask |= newly_ready;
-                while (newly_ready) {
-                    const unsigned s = static_cast<unsigned>(__builtin_ctz(newly_ready));
-                    newly_ready &= newly_ready - 1u;
-                    asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(peers_bf16 + s * n),
-                                         reinterpret_cast<__gm__ uint8_t*>(windows[s] + offset),
-                                         1, n * 2u, 0, 0, false,
-                                         asc_load_l2_cache_mode::NOTALLOC_KEEP, n * 2u, n * 2u);
+            if (contig_slots) {
+                if (rank > 0u) {
+                    const unsigned lo_b = rank * sent::kSliceBytes;
+                    asc_copy_gm2ub_align(peers_bf16,
+                                         reinterpret_cast<__gm__ bfloat16_t*>(windows[rank] + lane_base),
+                                         1u, lo_b, 0, 0, false, lmode_win, lo_b, lo_b);
+                }
+                if (rank < 7u) {
+                    const unsigned hi_b = (7u - rank) * sent::kSliceBytes;
+                    asc_copy_gm2ub_align(peers_bf16 + (rank + 1u) * stride_bf16,
+                                         reinterpret_cast<__gm__ bfloat16_t*>(
+                                             windows[rank] + lane_base + (rank + 1u) * sent::kSliceWords),
+                                         1u, hi_b, 0, 0, false, lmode_win, hi_b, hi_b);
+                }
+            } else {
+                if (rank > 0u) {
+                    asc_copy_gm2ub_align(peers_bf16,
+                                         reinterpret_cast<__gm__ bfloat16_t*>(windows[rank] + lane_base),
+                                         rank, n_bytes, 0, 0, false, lmode_win, sent::kSliceBytes, stride_bytes);
+                }
+                if (rank < 7u) {
+                    asc_copy_gm2ub_align(peers_bf16 + (rank + 1u) * stride_bf16,
+                                         reinterpret_cast<__gm__ bfloat16_t*>(
+                                             windows[rank] + lane_base + (rank + 1u) * sent::kSliceWords),
+                                         7u - rank, n_bytes, 0, 0, false, lmode_win, sent::kSliceBytes, stride_bytes);
                 }
             }
-            if (pulled_mask == 0xFFu) break;
-            AG_FENCE(PIPE_S, PIPE_MTE2);
+            asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID1);
+            asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID1);
+            dsv41_sent::check_max_u16_fp32_vf(
+                verdict, reinterpret_cast<__ubuf__ uint32_t*>(peers_bf16), total_vecs128);
+            asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID1);
+            asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID1);
+            if (verdict[0] < 0x3F80FFFFu) {
+                ready = true;
+                break;
+            }
+            asc_sync_notify(PIPE_S, PIPE_MTE2, EVENT_ID1);
+            asc_sync_wait(PIPE_S, PIPE_MTE2, EVENT_ID1);
         }
-        if (pulled_mask != 0xFFu) {
-            status = 0x7fc00100U | (~pulled_mask & 0xFFu);
-        } else {
-            asc_copy_ub2gm_align(self, stamp, 32u);
+        if (!ready) {
+            status = 0x7fc00500U;
         }
     }
 
     if (status) {
         asc_sync_pipe(PIPE_ALL);
-        stamp[0] = (status == seen[1]) ? old : epoch;
-        stamp[1] = status;
-        AG_FENCE(PIPE_S, PIPE_MTE3);
-        asc_copy_ub2gm_align(self, stamp, 32u);
-        asc_copy_ub2gm_align((__gm__ uint32_t*)(io + lane * ColsPerLane), stamp, 32u);
+        asc_store_dev(self, (status == orig_status) ? old : epoch);
+        asc_store_dev(self + 1u, status);
+        asc_store_dev(reinterpret_cast<__gm__ uint32_t*>(io + lane * ColsPerLane), status);
+        asc_sync_data_barrier(mem_dsb_t::DSB_DDR);
+        asc_sync_pipe(PIPE_ALL);
+        asc_set_ctrl(saved_ctrl);
     } else {
-        asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID1);
-        asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID1);
-        ag_sum8_bf16_to_fp32(work_fp32, peers_bf16, n);
+        // Advance self epoch (no DSB_DDR) + 2-DMA bulk (or 7-DMA) 0xFFFF re-arm overlapped with sum8!
+        asc_store_dev(self, epoch);
+        if (contig_slots) {
+            if (rank > 0u) {
+                const unsigned lo_b = rank * sent::kSliceBytes;
+                asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint16_t*>(windows[rank] + lane_base),
+                                     ffff_ub, 1u, lo_b, smode_win, lo_b, lo_b);
+            }
+            if (rank < 7u) {
+                const unsigned hi_b = (7u - rank) * sent::kSliceBytes;
+                asc_copy_ub2gm_align(
+                    reinterpret_cast<__gm__ uint16_t*>(windows[rank] + lane_base + (rank + 1u) * sent::kSliceWords),
+                    ffff_ub, 1u, hi_b, smode_win, hi_b, hi_b);
+            }
+        } else {
+            for (unsigned p = 0u; p < dsv41_sent::kWorld; ++p) {
+                if (p == rank) continue;
+                asc_copy_ub2gm_align(
+                    reinterpret_cast<__gm__ uint16_t*>(windows[rank] + lane_base + p * sent::kSliceWords),
+                    ffff_ub, 1u, n_bytes, smode_win, n_bytes, n_bytes);
+            }
+        }
+        ag_sum8_bf16_to_fp32(work_fp32, peers_bf16, n, stride_bf16);
+        asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID3);
+        asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID3);
+        asc_set_ctrl(saved_ctrl);
         asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID1);
         asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID1);
         asc_copy_ub2gm_align(io + lane * ColsPerLane, work_fp32, rows, ColsPerLane * 4u,
                              asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, kRow * 4u, ColsPerLane * 4u);
     }
-    asc_sync_pipe(PIPE_ALL);
-    asc_set_ctrl(saved_ctrl);
 }
 
 #undef AG_FENCE

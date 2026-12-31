@@ -103,6 +103,18 @@ class Dsv41Abi4DescriptorTests(unittest.TestCase):
         )
         self.assertEqual(len(q_p), indexer_mod.QUANT_LIGHTNING_INDEXER_PARAMS_LEN)
         self.assertEqual(q_p[:6], [48, 8, 1088, 2, 512, 0])
+        wins = _mock_windows()
+        q_p8 = indexer_mod.pack_quant_lightning_indexer_params_list(
+            t=48, bs=8, max_pages=1088, cmp_ratio=1, max_idx_pages=2048,
+            emit_candidates=True, tp_rank=3, tp_world=8, windows=wins,
+        )
+        self.assertEqual(len(q_p8), indexer_mod.QUANT_LIGHTNING_INDEXER_TP8_PARAMS_LEN)
+        self.assertEqual(q_p8[10:13], [3, 8, indexer_mod.QUANT_LIGHTNING_INDEXER_DEFAULT_S8_MIN_TILES])
+        unpacked_wins = [
+            (q_p8[16 + 2 * i] & 0xFFFFFFFF) | ((q_p8[17 + 2 * i] & 0xFFFFFFFF) << 32)
+            for i in range(8)
+        ]
+        self.assertEqual(unpacked_wins, wins)
         qm = indexer_mod.build_quant_lightning_indexer_manifest(t=48, topk=512, cand_topk_blocks=2048)
         self.assertEqual(qm["abi"], 4)
         self.assertEqual(
@@ -428,7 +440,7 @@ def verify_npu_artifacts() -> None:
 
     fused_dir = resolve_fused_ops_dir()
     required_so = {
-        "libmoe.so": ("v41_init", "v41_windows", "v41_has_mb64", "v41_close"),
+        "libmoe.so": ("v41_init", "v41_windows", "v41_has_mb64", "v41_has_sent", "v41_close"),
         "libmoe_mb.so": ("project_ffn_tp8_mb", "moe_mb_ws_misc_bytes"),
         "libpa_kv_bridge.so": ("run_pa_assign_extend_uniform",),
         "libdsv41_opcmd.so": ("opcmd_moe_ffn_mb", "opcmd_pa_assign_extend_uniform", "opcmd_drain_task_queue"),
