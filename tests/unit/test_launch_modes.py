@@ -1,8 +1,10 @@
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 LAUNCH = Path(__file__).resolve().parents[2] / "scripts" / "launch.sh"
 
@@ -10,7 +12,12 @@ LAUNCH = Path(__file__).resolve().parents[2] / "scripts" / "launch.sh"
 # stub interpreter is enough to see what the server would have been started with:
 # the environment launch.sh exported, and the switches it passed on.
 STUB = """#!/usr/bin/env bash
+if [[ $1 == "-" ]]; then
+  echo "STUB_VALIDATION" >&2
+  exec "$TEST_PYTHON" "$@"
+fi
 echo "STUB_ENV MK_DRAFT=${SGLANG_NPU_MK_DRAFT_DECODE} FUSE=${SGLANG_NPU_FUSE_DRAFT_DECODE}"
+echo "POOL=${SGLANG_NPU_MK_EXPERT_POOL:-0}"
 echo "$@"
 """
 
@@ -19,6 +26,7 @@ def run(*args, python=None):
     env = dict(os.environ, MODEL="/tmp/unused-checkpoint")
     if python is not None:
         env["PYTHON"] = python
+        env["TEST_PYTHON"] = sys.executable
     return subprocess.run(
         ["bash", str(LAUNCH), *args], env=env, capture_output=True, text=True
     )
@@ -32,6 +40,50 @@ def config(mode=None):
 
 
 class LaunchModeTests(unittest.TestCase):
+    @patch.dict(os.environ, STEPS="5", SGLANG_NPU_MK_EXPERT_POOL="1")
+    def test_expert_pool_is_consumed_by_launcher(self):
+        flag = "--speculative-expert-pool-config"
+        cfg = '{"protected_positions": 3, "suffix_experts": 0}'
+        self.assertEqual(config()["expert_pool"], "P2E2")
+        preview = run("--print-config", f"{flag}={cfg}")
+        self.assertIn("expert_pool=P3E0", preview.stdout)
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp) / "python3"
+            stub.write_text(STUB, encoding="utf-8")
+            stub.chmod(0o755)
+            result = run("mega_spec_fused_draft", "--enable-metrics", flag, cfg,
+                         "--port", "12345", python=str(stub))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("STUB_VALIDATION", result.stderr)
+        self.assertIn("POOL=P3E0", result.stdout)
+        self.assertNotIn(flag, result.stdout)
+        self.assertIn("--enable-metrics --port 12345", result.stdout)
+
+    @patch.dict(os.environ, SGLANG_NPU_MK_EXPERT_POOL="1")
+    def test_inherited_pool_matches_preview_in_every_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp) / "python3"
+            stub.write_text(STUB, encoding="utf-8")
+            stub.chmod(0o755)
+            for mode in ("mega_nospec", "sglang_spec", "sglang_nospec", "mega_spec_sglang_draft",
+                         "mega_spec_fused_draft", "mega_spec_no_fuse_draft"):
+                with self.subTest(mode=mode):
+                    expected = "P2E2" if mode.startswith("mega_spec_") else "0"
+                    self.assertEqual(config(mode)["expert_pool"], expected)
+                    result = run(mode, python=str(stub))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(f"POOL={expected}", result.stdout.splitlines())
+
+    @patch.dict(os.environ, STEPS="5")
+    def test_expert_pool_checks_effective_verify_width(self):
+        flag = "--speculative-expert-pool-config"
+        cfg = '{"protected_positions":6,"suffix_experts":8}'
+        self.assertIn("expert_pool=P6E8", run("--print-config", flag, cfg).stdout)
+        for args in (("sglang_spec",), ("mega_nospec",), ("--speculative-num-steps=4",),
+                     ("--speculative-num-draft-tokens", "5"), (flag, cfg)):
+            with self.subTest(args=args):
+                self.assertNotEqual(run("--print-config", *args, flag, cfg).returncode, 0)
+
     def test_two_dimensions_are_independent(self):
         # (target impl, draft impl, draft fused, MK owns draft, supported)
         expected = {

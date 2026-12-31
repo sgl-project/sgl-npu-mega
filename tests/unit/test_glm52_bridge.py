@@ -77,6 +77,45 @@ class TestGlm52Bridge(unittest.TestCase):
             for layer, view in enumerate((first, second)):
                 self.assertEqual((view.data_ptr(), view.storage_offset()), (source[layer].data_ptr(), source[layer].storage_offset()))
 
+    def test_expert_pool_votes_cached_per_verify_shape(self):
+        req_pool, pool, model = self.fixture(req_rows=2)
+        model.config.index_topk = 16
+        model.config.num_experts_per_tok = 8
+        with (
+            patch.object(packed, "get_token_to_kv_pool", return_value=pool),
+            patch.object(packed, "get_req_to_token_pool", return_value=req_pool),
+        ):
+            for config, expected in (
+                (None, None), ((6, 2), None), ((2, 8), None),
+                ((1, 0), [8, 0, 0, 0, 0, 0]), ((2, 2), [8, 8, 2, 2, 2, 2]),
+                ((3, 1), [8, 8, 8, 1, 1, 1]),
+            ):
+                bridge = packed.Glm52PackedDecodeBridge(model)
+                bridge.expert_pool = config
+                for short in (False, True):
+                    addresses = {}
+                    for size in (2, 1, 2):
+                        positions = torch.arange(6).repeat(size)
+                        batch = NS(
+                            batch_size=size, req_pool_indices=torch.arange(size), spec_info=None,
+                            out_cache_loc=req_pool.req_to_token[0, positions],
+                        )
+                        step = bridge.build_target_verify(
+                            batch, positions, positions, short=short
+                        )
+                        votes = step.info.expert_pool_votes
+                        if expected is None:
+                            self.assertIsNone(votes)
+                        else:
+                            self.assertEqual(votes.tolist(), expected * size)
+                            self.assertEqual(votes.data_ptr(), addresses.setdefault(size, votes.data_ptr()))
+                ids = torch.ones(2, dtype=torch.long)
+                batch = NS(
+                    batch_size=2, req_pool_indices=torch.arange(2), spec_info=None,
+                    out_cache_loc=req_pool.req_to_token[:, 1],
+                )
+                self.assertIsNone(bridge.build(batch, ids, ids).info.expert_pool_votes)
+
     def test_short_indices_target_suffix_and_index_share(self):
         req_pool, pool, model = self.fixture()
         model.config.index_topk = 16

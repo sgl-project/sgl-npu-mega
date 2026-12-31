@@ -21,7 +21,7 @@ from .policy import (
     draft_mode,
     is_plain_greedy,
     mk_draft_enabled,
-    serving_config_failures,
+    resolve_serving_config,
     window_fits,
 )
 from .routing import TargetRoute, agree_target_route, all_admit, check_tp_routing
@@ -375,7 +375,8 @@ def open_role(
     backend = "full" if graph_config is None else graph_config.decode.backend
     if backend != "full":
         reasons.append(f"decode.backend={backend!r}, expected 'full'")
-    reasons.extend(serving_config_failures(cfg, constraints=constraints))
+    failures, expert_pool = resolve_serving_config(cfg, constraints=constraints)
+    reasons.extend(failures)
     if not runner.physical_slots:
         reasons.append("request ids are virtual")
     if envs.SGLANG_ENABLE_OVERLAP_PLAN_STREAM.get():
@@ -393,8 +394,9 @@ def open_role(
             "MK graph replay is disabled with --enable-memory-saver",
             expected=True,
         )
+    options = {"expert_pool": expert_pool} if role == "target" and expert_pool is not None else {}
     model_reasons, bridge = accept(
-        runner.model, runner.token_to_kv_pool, draft=role == "nextn"
+        runner.model, runner.token_to_kv_pool, draft=role == "nextn", **options
     )
     if model_reasons:
         return decline("; ".join(model_reasons))

@@ -14,22 +14,16 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import platform
 import re
 import shutil
 import subprocess
 import tempfile
 
-
-def _arch_prefix() -> str:
-    env_arch = os.environ.get('ARCH_PREFIX', '').strip()
-    if env_arch:
-        return env_arch
-    return 'aarch64-linux' if platform.machine().lower() in ('aarch64', 'arm64') else 'x86_64-linux'
+from sgl_npu_mega.paths import cann_arch_prefix
 
 
 def _build_plan(source, cann, work, templates):
-    arch = _arch_prefix()
+    arch = cann_arch_prefix()
     sdk = cann / 'compiler/tikcpp/tikcfw'
     compiler = cann / 'tools/bisheng_compiler/bin'
     includes = [sdk, sdk / 'impl', sdk / 'interface', sdk / 'lib', sdk / 'tiling',
@@ -123,7 +117,7 @@ def _valid_artifacts(root, names):
 
 
 def _fast_cache_key(cann, source, templates, sdk_objects, units, links):
-    digest = hashlib.sha256(f'{cann}:{_arch_prefix()}'.encode())
+    digest = hashlib.sha256(f'{cann}:{cann_arch_prefix()}'.encode())
     watched = (
         set(templates)
         | {source / f'{name}.cpp' for name in ('tiling', 'mc2_resource', 'replay_service', 'p2p_ipc')}

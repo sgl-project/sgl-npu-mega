@@ -15,6 +15,8 @@ GLM52 = ModelConstraints(
     page_size=128,
     kv_cache_dtype="fp8_e4m3",
     tp_size=8,
+    expert_pool_top_k=8,
+    expert_pool_preset="p2e2",
 )
 
 SUPPORTED_MODELS = {

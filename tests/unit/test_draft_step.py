@@ -80,6 +80,24 @@ class DraftSwitchTests(unittest.TestCase):
         _clear_caches()
         self.addCleanup(_clear_caches)
 
+    @patch.dict(os.environ, SGLANG_NPU_MK_EXPERT_POOL="1", clear=True)
+    def test_only_speculative_target_receives_resolved_pool(self):
+        runner = NS(physical_slots=True, model=Mock(), token_to_kv_pool=Mock())
+        accept = Mock(return_value=([], Mock()))
+        bind = partial(open_role, runner, accept=accept, build_runtime=Mock(), constraints=GLM52)
+        self.assertIsInstance(bind(_cfg(), "target"), Binding)
+        self.assertEqual(accept.call_args.kwargs, {"draft": False, "expert_pool": (2, 2)})
+        self.assertIsInstance(bind(_cfg(), "nextn"), Binding)
+        self.assertEqual(accept.call_args.kwargs, {"draft": True})
+
+        accept.reset_mock()
+        cfg = _cfg()
+        cfg.speculative_algorithm = None
+        for value in ("1", "invalid"):
+            os.environ["SGLANG_NPU_MK_EXPERT_POOL"] = value
+            self.assertIn("SGLANG_NPU_MK_EXPERT_POOL", bind(cfg, "target").reason)
+        accept.assert_not_called()
+
     def test_only_non_speculative_target_ignores_invalid_draft_settings(self):
         cfg = _cfg()
         cfg.speculative_algorithm = None

@@ -1,7 +1,9 @@
 """Serving admission policy and native-capture gating for the MegaKernel plugin."""
 
 from dataclasses import dataclass
+import json
 import os
+import re
 import warnings
 from functools import lru_cache
 
@@ -21,6 +23,8 @@ class ModelConstraints:
     kv_cache_dtype: str
     tp_size: int
     max_window: int | None = None
+    expert_pool_top_k: int | None = None
+    expert_pool_preset: str | None = None
 
 
 def open_native_capture():
@@ -33,6 +37,40 @@ def open_native_capture():
     if SCHEDULING_MODE not in ("static", "dynamic") or not torch.npu.get_device_name().startswith("Ascend950"):
         raise UnsupportedNativeCapture("Native tiles require static or dynamic scheduling on Ascend950")
     return MegaCapture(native_ops=TORCH_CAPTURE)
+
+
+def expert_pool_config(
+    *, constraints: ModelConstraints, steps: int | None = None, config: str | None = None,
+) -> tuple[int, int] | None:
+    """Resolve the launcher's JSON option or the plugin's compact environment value."""
+    name = "--speculative-expert-pool-config" if config is not None else "SGLANG_NPU_MK_EXPERT_POOL"
+    value = os.getenv(name, "0").strip().lower() if config is None else None
+    if value == "0":
+        return None
+    top_k = constraints.expert_pool_top_k
+    if top_k is None:
+        raise ValueError(f"{name} is not supported by this model")
+    if config is not None:
+        try:
+            obj = json.loads(config)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{name} requires valid JSON: {exc.msg}") from None
+        if not isinstance(obj, dict) or obj.keys() != {"protected_positions", "suffix_experts"}:
+            raise ValueError(f"{name} requires exactly protected_positions and suffix_experts")
+        p, e = obj["protected_positions"], obj["suffix_experts"]
+    else:
+        if value == "1" and constraints.expert_pool_preset:
+            value = constraints.expert_pool_preset
+        match = re.fullmatch(r"p([1-9][0-9]*)e(0|[1-9][0-9]*)", value)
+        if not match:
+            raise ValueError(f"{name} must be 0, 1 or PxEy, got {value!r}")
+        p, e = int(match[1]), int(match[2])
+    if type(p) is not int or p < 1 or (steps is not None and p > steps + 1):
+        limit = f"1..{steps + 1}" if steps is not None else ">= 1"
+        raise ValueError(f"{name} requires integer protected_positions {limit}, got {p!r}")
+    if type(e) is not int or not 0 <= e <= top_k:
+        raise ValueError(f"{name} requires integer suffix_experts 0..{top_k}, got {e!r}")
+    return p, e
 
 
 @lru_cache(None)
@@ -67,7 +105,13 @@ def mk_draft_enabled():
     return enabled
 
 
-def serving_config_failures(
+def serving_config_failures(args, *, constraints: ModelConstraints):
+    """Expose just the failures to the argument-resolution hook."""
+    failures, _ = resolve_serving_config(args, constraints=constraints)
+    return failures
+
+
+def resolve_serving_config(
     args,
     *,
     constraints: ModelConstraints,
@@ -142,7 +186,14 @@ def serving_config_failures(
             f"steps={num_steps} "
             f"draft_tokens={num_draft_tokens}"
         )
-    return failures
+    expert_pool = None
+    try:
+        expert_pool = expert_pool_config(constraints=constraints, steps=num_steps)
+    except ValueError as exc:
+        failures.append(str(exc))
+    if expert_pool is not None and algorithm is None:
+        failures.append("SGLANG_NPU_MK_EXPERT_POOL requires speculative verification")
+    return failures, expert_pool
 
 
 def is_plain_greedy(batch):

@@ -98,7 +98,7 @@ def target_shape_ok(batch, steps: int) -> bool:
     return False
 
 
-def _packed_layout_reasons(model, pool):
+def _packed_layout_reasons(model, pool, *, expert_pool=None):
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
 
     reasons = []
@@ -124,6 +124,11 @@ def _packed_layout_reasons(model, pool):
         "index_head_dim": 128,
         "vocab_size": 154880,
     }
+    if expert_pool is not None:
+        dims.update(
+            n_routed_experts=256, num_experts_per_tok=8, scoring_func="sigmoid",
+            topk_method="noaux_tc", n_group=1, topk_group=1, norm_topk_prob=True,
+        )
     reasons.extend(
         f"{name}={getattr(model.config, name, None)!r}, expected {size}"
         for name, size in dims.items()
@@ -134,13 +139,13 @@ def _packed_layout_reasons(model, pool):
     return reasons
 
 
-def accept(model, pool, *, draft: bool):
+def accept(model, pool, *, draft: bool, expert_pool=None):
     """Validate the native model and bind its existing weights and KV pool."""
     from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
         is_mla_preprocess_enabled,
     )
 
-    reasons = _packed_layout_reasons(model, pool)
+    reasons = _packed_layout_reasons(model, pool, expert_pool=expert_pool)
     if reasons:
         return reasons, None
     if model.model.embed_tokens.weight.shape != (
@@ -157,6 +162,7 @@ def accept(model, pool, *, draft: bool):
         ], None
     bridge_cls = NextNBridge if draft else Glm52PackedDecodeBridge
     bridge = bridge_cls(model, packed_rope_split_half=is_mla_preprocess_enabled())
+    bridge.expert_pool = expert_pool
     try:
         bridge._validate_pool(pool, 1 if draft else model.config.num_hidden_layers)
         bridge._indexer_rope_cache(bridge._get_first_attention())
@@ -205,6 +211,7 @@ class _DecodeBuffers:
     indexer_sin_cache: torch.Tensor
     previous_hidden_states: torch.Tensor | None = None
     short_context_indices: torch.Tensor | None = None
+    expert_pool_votes: torch.Tensor | None = None
     seed_topk_indices: torch.Tensor | None = None
 
 
@@ -213,6 +220,7 @@ class Glm52PackedDecodeBridge:
 
     def __init__(self, model, *, packed_rope_split_half=True):
         self.model = model
+        self.expert_pool: tuple[int, int] | None = None
         self._packed_rope_split_half = packed_rope_split_half
         self._shared_cache = None
         self._shared_pool = None
@@ -558,6 +566,15 @@ class Glm52PackedDecodeBridge:
             b.short_context_indices = torch.empty(
                 (size, rows // size, 1, self.index_topk), dtype=torch.int32, device=ids.device
             )
+        if self.expert_pool is not None and phase in ("verify", "verify_short") and b.expert_pool_votes is None:
+            protected, suffix_experts = self.expert_pool
+            width = rows // size
+            top_k = self.model.config.num_experts_per_tok
+            if protected < width and suffix_experts < top_k:
+                # Target replay currently requires an exact batch. Padded replay
+                # must refresh votes in place and mark inactive rows with -1.
+                b.expert_pool_votes = torch.full((rows,), suffix_experts, dtype=torch.int32, device=ids.device)
+                b.expert_pool_votes.view(size, width)[:, :protected] = top_k
         if ids.device.type == "npu":
             from .target_metadata import stage_target
 
@@ -619,6 +636,7 @@ class Glm52PackedDecodeBridge:
             indexer_cos_cache=b.indexer_cos_cache,
             indexer_sin_cache=b.indexer_sin_cache,
             packed_rope_split_half=self._packed_rope_split_half,
+            expert_pool_votes=b.expert_pool_votes,
             kv_pool=pool,
         )
 

@@ -4,13 +4,23 @@ from __future__ import annotations
 
 import json
 from functools import lru_cache
+import os
 from pathlib import Path
+import platform
 
 _PKG_ROOT = Path(__file__).resolve().parent
 _PKG_RUNTIME = _PKG_ROOT / "operators" / "runtime"
 
 #: AscendC payload library bundled inside platform wheels.
 PAYLOAD_SO_NAME = "ascendc_ops.so"
+
+
+def cann_arch_prefix() -> str:
+    """Resolve the CANN host include directory for AscendC builds."""
+    override = os.environ.get("ARCH_PREFIX", "").strip()
+    if override:
+        return override
+    return "aarch64-linux" if platform.machine().lower() in ("aarch64", "arm64") else "x86_64-linux"
 
 
 def _payload_so(home: Path) -> Path | None:

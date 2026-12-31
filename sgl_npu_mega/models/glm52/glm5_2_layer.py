@@ -345,9 +345,9 @@ class Glm52MoE(nn.Module):
             routed_scaling_factor=model_args.routed_scaling_factor,
         )
 
-    def forward(self, hidden_states: Tensor) -> Tensor:
+    def forward(self, hidden_states: Tensor, expert_pool_votes=None) -> Tensor:
         """Run router, routed experts and shared expert, returning the MoE output."""
-        topk_out, expert_idx_out = self.gate(hidden_states)
+        topk_out, expert_idx_out = self.gate(hidden_states, expert_pool_votes=expert_pool_votes)
 
         routing = None
         capture = current_capture()
@@ -497,6 +497,10 @@ class Glm52DecoderLayer(nn.Module):
             else:
                 hidden_state, residual = self.post_attention_layernorm(hidden_state, residual)
                 # ④ mlp: feed-forward network (dense MLP or MoE).
-                hidden_state = self.mlp(hidden_state)
+                votes = getattr(forward_batch_info, "expert_pool_votes", None)
+                if votes is not None and isinstance(self.mlp, Glm52MoE):
+                    hidden_state = self.mlp(hidden_state, expert_pool_votes=votes)
+                else:
+                    hidden_state = self.mlp(hidden_state)
 
             return hidden_state, residual, topk_indices
