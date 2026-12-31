@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tests.unit._fixtures import make_server_cfg as _cfg
 from sgl_npu_mega.integration.policy import serving_config_failures
@@ -404,6 +404,28 @@ class Dsv41MirrorlessAndPolicyTests(unittest.TestCase):
         self.assertEqual(_resolve_max_rope_len(cfg_1m, 2000000), 1048576)
         cfg_short = NS(max_position_embeddings=65536)
         self.assertEqual(_resolve_max_rope_len(cfg_short, 135168), 65536)
+
+
+class Dsv41DirectReduceTests(unittest.TestCase):
+    def test_window_query_failure_releases_native_state_before_retry(self):
+        from sgl_npu_mega.models.dsv41_flash import weights
+
+        reducer = weights.Dsv41DirectReduce.__new__(weights.Dsv41DirectReduce)
+        reducer.rank, reducer.device_group = 0, object()
+        reducer._comm = comm = weights._PTR(1234)
+        reducer._windows_fn = Mock(return_value=-6)
+        reducer._close, reducer._destroy = Mock(), Mock()
+        with patch.object(weights.torch, "npu", create=True) as npu, patch.object(
+            weights.dist, "barrier"
+        ), patch.object(weights.atexit, "register") as register:
+            npu.synchronize.side_effect = [None, None, RuntimeError("cleanup sync failed")]
+            with self.assertRaisesRegex(RuntimeError, "v41_windows failed"):
+                reducer._attach_windows()
+            reducer.close()
+        register.assert_not_called()
+        reducer._close.assert_called_once_with()
+        reducer._destroy.assert_called_once_with(comm)
+        self.assertFalse(reducer._comm)
 
 
 class Dsv41DraftResourceTests(unittest.TestCase):

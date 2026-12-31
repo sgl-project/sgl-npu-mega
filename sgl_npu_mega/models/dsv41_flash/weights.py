@@ -12,6 +12,7 @@ import math
 import os
 import struct
 from collections import deque
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -803,40 +804,48 @@ class Dsv41DirectReduce:
             self._destroy(self._comm)
             self._comm = _PTR()
             raise RuntimeError(f"v41_init failed ({rc})")
-        atexit.register(self.close)
-        torch.npu.synchronize()
-        dist.barrier(group=self.device_group)
-        torch.npu.synchronize()
+        self._attach_windows()
 
-        arr = _WIN_ARRAY()
-        rk = ct.c_uint32(0)
-        rc = self._windows_fn(arr, ct.byref(rk))
-        if rc != 0 or int(rk.value) != self.rank:
-            raise RuntimeError(f"v41_windows failed ({rc})")
-        self._win_arr = arr
-        has_mb64_fn = getattr(self.moe_lib, "v41_has_mb64", None)
-        if has_mb64_fn is not None:
-            has_mb64_fn.argtypes = []
-            has_mb64_fn.restype = ct.c_int
-            self.has_mb64 = bool(has_mb64_fn())
-        else:
-            self.has_mb64 = False
-        self.moe_lib.v41_has_sent.argtypes = []
-        self.moe_lib.v41_has_sent.restype = ct.c_int
-        self.has_sent = bool(self.moe_lib.v41_has_sent())
+    def _attach_windows(self) -> None:
+        # v41_init owns process-wide state. Roll it back before another constructor can retry.
+        try:
+            torch.npu.synchronize()
+            dist.barrier(group=self.device_group)
+            torch.npu.synchronize()
+            arr = _WIN_ARRAY()
+            rk = ct.c_uint32(0)
+            rc = self._windows_fn(arr, ct.byref(rk))
+            if rc != 0 or int(rk.value) != self.rank:
+                raise RuntimeError(f"v41_windows failed ({rc})")
+            self._win_arr = arr
+            has_mb64_fn = getattr(self.moe_lib, "v41_has_mb64", None)
+            if has_mb64_fn is not None:
+                has_mb64_fn.argtypes = []
+                has_mb64_fn.restype = ct.c_int
+            self.has_mb64 = bool(has_mb64_fn()) if has_mb64_fn is not None else False
+            self.moe_lib.v41_has_sent.argtypes = []
+            self.moe_lib.v41_has_sent.restype = ct.c_int
+            self.has_sent = bool(self.moe_lib.v41_has_sent())
+            atexit.register(self.close)
+        except BaseException:
+            self.close()
+            raise
 
     def windows(self) -> tuple[int, Any]:
         return self.rank, self._win_arr
 
     def close(self) -> None:
-        if getattr(self, "_comm", None) is not None and self._comm.value:
-            try:
-                torch.npu.synchronize()
-                self._close()
-                self._destroy(self._comm)
-            except Exception:  # pylint: disable=broad-exception-caught
-                pass
-            self._comm = _PTR()
+        comm = getattr(self, "_comm", None)
+        if not comm:
+            return
+        self._comm = _PTR()
+        # A failed synchronization must not prevent releasing the native context or communicator.
+        with suppress(Exception):
+            torch.npu.synchronize()
+        with suppress(Exception):
+            self._close()
+        with suppress(Exception):
+            self._destroy(comm)
 
 
 def get_or_init_direct_reduce(build_dir: Path) -> Dsv41DirectReduce:
