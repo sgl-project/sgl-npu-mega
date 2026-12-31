@@ -299,6 +299,68 @@ def _dequant_fp8_slice(raw: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     return (x * factors[:, None, :, None]).reshape(n, k).to(torch.bfloat16).contiguous()
 
 
+def _pack_mx4_pairs(pairs: torch.Tensor) -> torch.Tensor:
+    """Interleave the low and high nibbles of each byte pair into adjacent MXFP4 codes."""
+    lo, hi = pairs[..., 0], pairs[..., 1]
+    return torch.stack(((lo & 15) | ((hi & 15) << 4), (lo >> 4) | (hi & 240)), dim=-1)
+
+
+def _pack_sym288(
+    w13_q: torch.Tensor,
+    w13_s: torch.Tensor,
+    w2_q: torch.Tensor,
+    w2_s: torch.Tensor,
+    destinations: int,
+    group: Any,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pack one or eight 288-channel slices. Only whole-expert inputs need all-to-all."""
+    e = int(w13_q.shape[0])
+    width = destinations * H_LOCAL
+    assert w13_q.shape == (e, 2, width, D // 2), f"bad w13_q shape {tuple(w13_q.shape)}"
+    assert w13_s.shape == (e, 2, width, D // 32), f"bad w13_s shape {tuple(w13_s.shape)}"
+    assert w2_q.shape == (e, D, width // 2), f"bad w2_q shape {tuple(w2_q.shape)}"
+    assert w2_s.shape == (e, D, width // 32), f"bad w2_s shape {tuple(w2_s.shape)}"
+    panels = destinations * e
+    ep = panels // WORLD
+
+    def exchange(data: torch.Tensor) -> torch.Tensor:
+        if destinations == 1:
+            return data.reshape(-1)
+        send = data.reshape(WORLD, -1).contiguous()
+        recv = torch.empty_like(send)
+        dist.all_to_all_single(recv, send, group=group)
+        return recv.view(-1)
+
+    # Gate and up projections store all 256-channel main panels before the 32-channel tails.
+    q = w13_q.view(torch.uint8).view(e, 2, destinations, H_LOCAL, D // 2).permute(2, 0, 1, 3, 4).contiguous()
+    main = q[..., :256, :].reshape(panels * 4, 8, 2, 8, 20, 8, 16).permute(0, 4, 5, 1, 3, 6, 2).contiguous()
+    main = _pack_mx4_pairs(main)
+    bm = exchange(main)
+    del main
+    tail = q[..., 256:, :].reshape(panels, 4, 2, 8, 20, 8, 16).permute(0, 4, 5, 1, 3, 6, 2).contiguous()
+    del q
+    tail = _pack_mx4_pairs(tail)
+    bt = exchange(tail)
+    del tail
+    b = torch.cat((bm, bt)).view(ep, 2 * H // 64, D // 256, 8192)
+    del bm, bt
+
+    s = w13_s.view(torch.uint8).view(e, 2, destinations, H_LOCAL, D // 32).permute(2, 0, 1, 3, 4).contiguous()
+    sbm = exchange(s[..., :256, :].reshape(panels, 4, 8, 16, 20, 4, 2).permute(0, 1, 4, 2, 5, 3, 6))
+    sbt = exchange(s[..., 256:, :].reshape(panels, 1, 4, 16, 20, 4, 2).permute(0, 1, 4, 2, 5, 3, 6))
+    del s
+    sb = torch.cat((sbm, sbt)).view(ep, 2 * H // 64, D // 256, 512)
+    del sbm, sbt
+
+    # One down-projection panel holds nine 32-channel groups. Pad the final pair with unit scale.
+    down = w2_q.view(torch.uint8).view(e, 64, 5, 2, 8, destinations, 9, 16)
+    db = exchange(_pack_mx4_pairs(down.permute(5, 0, 1, 6, 2, 4, 7, 3).contiguous()))
+    scales = w2_s.view(torch.uint8).view(e, D, destinations, 9).permute(2, 0, 1, 3)
+    padded = F.pad(scales, (0, 1), value=127).contiguous()
+    dsb = exchange(padded.view(panels, 64, 5, 16, 5, 2).permute(0, 1, 2, 4, 3, 5))
+    return b, sb, db.view(ep, D // 64, H // 256, 8192), dsb.view(panels, 64, 800)
+
+
 @torch.no_grad()
 def redistribute_sym288(
     w13_q: torch.Tensor,
@@ -307,61 +369,8 @@ def redistribute_sym288(
     w2_s: torch.Tensor,
     group: Any,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Redistribute 48 rank-local experts into uniform 288-channel TP8 sym-288 NZ panels."""
-    ep = int(w13_q.shape[0])
-    u8_13, s8_13 = w13_q.view(torch.uint8), w13_s.view(torch.uint8)
-    wq2 = u8_13.view(ep, 2, WORLD, H_LOCAL, D // 2).permute(2, 0, 1, 3, 4).contiguous()
-    ws2 = s8_13.view(ep, 2, WORLD, H_LOCAL, D // 32).permute(2, 0, 1, 3, 4).contiguous()
-
-    wqm = wq2[:, :, :, :256, :].reshape(WORLD * ep * 4, 8, 2, 8, 20, 8, 16).permute(0, 4, 5, 1, 3, 6, 2).contiguous()
-    lo, hi = wqm[..., 0], wqm[..., 1]
-    bm_s = torch.stack(((lo & 15) | ((hi & 15) << 4), ((lo >> 4) & 15) | (hi & 240)), dim=-1).reshape(WORLD, -1).contiguous()
-    del wqm, lo, hi
-    bm_r = torch.empty_like(bm_s)
-    dist.all_to_all_single(bm_r, bm_s, group=group)
-    del bm_s
-
-    wqt = wq2[:, :, :, 256:, :].reshape(WORLD * ep, 4, 2, 8, 20, 8, 16).permute(0, 4, 5, 1, 3, 6, 2).contiguous()
-    del wq2
-    lot, hit = wqt[..., 0], wqt[..., 1]
-    bt_s = torch.stack(((lot & 15) | ((hit & 15) << 4), ((lot >> 4) & 15) | (hit & 240)), dim=-1).reshape(WORLD, -1).contiguous()
-    del wqt, lot, hit
-    bt_r = torch.empty_like(bt_s)
-    dist.all_to_all_single(bt_r, bt_s, group=group)
-    del bt_s
-    b = torch.cat([bm_r.reshape(-1), bt_r.reshape(-1)], dim=0).view(ep, 2 * H // 64, D // 256, 8192).contiguous()
-    del bm_r, bt_r
-
-    sbm_s = ws2[:, :, :, :256, :].reshape(WORLD, ep, 4, 8, 16, 20, 4, 2).permute(0, 1, 2, 5, 3, 6, 4, 7).reshape(WORLD, -1).contiguous()
-    sbm_r = torch.empty_like(sbm_s)
-    dist.all_to_all_single(sbm_r, sbm_s, group=group)
-    del sbm_s
-    sbt_s = ws2[:, :, :, 256:, :].reshape(WORLD, ep, 1, 4, 16, 20, 4, 2).permute(0, 1, 2, 5, 3, 6, 4, 7).reshape(WORLD, -1).contiguous()
-    del ws2
-    sbt_r = torch.empty_like(sbt_s)
-    dist.all_to_all_single(sbt_r, sbt_s, group=group)
-    del sbt_s
-    sb = torch.cat([sbm_r.reshape(-1), sbt_r.reshape(-1)], dim=0).view(ep, 2 * H // 64, D // 256, 512).contiguous()
-    del sbm_r, sbt_r
-
-    u8_2, s8_2 = w2_q.view(torch.uint8), w2_s.view(torch.uint8)
-    w2q = u8_2.view(ep, 64, 5, 2, 8, WORLD, 9, 16).permute(5, 0, 1, 6, 2, 4, 7, 3).contiguous()
-    lo2, hi2 = w2q[..., 0], w2q[..., 1]
-    db_s = torch.stack(((lo2 & 15) | ((hi2 & 15) << 4), ((lo2 >> 4) & 15) | (hi2 & 240)), dim=-1).reshape(WORLD, -1).contiguous()
-    del w2q, lo2, hi2
-    db_r = torch.empty_like(db_s)
-    dist.all_to_all_single(db_r, db_s, group=group)
-    del db_s
-    db = db_r.view(ep, D // 64, H // 256, 8192).contiguous()
-
-    w2s = F.pad(s8_2.view(ep, D, WORLD, 9).permute(2, 0, 1, 3), (0, 1), value=127).contiguous()
-    dsb_s = w2s.view(WORLD, ep, 64, 5, 16, 5, 2).permute(0, 1, 2, 3, 5, 4, 6).reshape(WORLD, -1).contiguous()
-    del w2s
-    dsb_r = torch.empty_like(dsb_s)
-    dist.all_to_all_single(dsb_r, dsb_s, group=group)
-    del dsb_s
-    dsb = dsb_r.view(ep * WORLD, 64, 800).contiguous()
-    return b, sb, db, dsb
+    """Redistribute whole rank-local experts into uniform TP8 sym-288 NZ panels."""
+    return _pack_sym288(w13_q, w13_s, w2_q, w2_s, WORLD, group)
 
 
 @torch.no_grad()
@@ -371,78 +380,8 @@ def pack_sym288_local(
     w2_q: torch.Tensor,
     w2_s: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Pack rank-local Pure-TP8 MXFP4 slices directly into DeepSeek-V4.1-Flash sym-288 NZ layout."""
-    e = int(w13_q.shape[0])
-    assert w13_q.shape == (e, 2, H_LOCAL, D // 2), f"bad w13_q shape {tuple(w13_q.shape)}"
-    assert w13_s.shape == (e, 2, H_LOCAL, D // 32), f"bad w13_s shape {tuple(w13_s.shape)}"
-    assert w2_q.shape == (e, D, H_LOCAL // 2), f"bad w2_q shape {tuple(w2_q.shape)}"
-    assert w2_s.shape == (e, D, H_LOCAL // 32), f"bad w2_s shape {tuple(w2_s.shape)}"
-
-    wqm = (
-        w13_q[:, :, :256, :]
-        .reshape(e * 4, 8, 2, 8, 20, 8, 16)
-        .permute(0, 4, 5, 1, 3, 6, 2)
-        .contiguous()
-    )
-    lo, hi = wqm[..., 0], wqm[..., 1]
-    bm = torch.stack(
-        ((lo & 15) | ((hi & 15) << 4), ((lo >> 4) & 15) | (hi & 240)), dim=-1
-    ).reshape(-1)
-    del wqm, lo, hi
-
-    wqt = (
-        w13_q[:, :, 256:, :]
-        .reshape(e, 4, 2, 8, 20, 8, 16)
-        .permute(0, 4, 5, 1, 3, 6, 2)
-        .contiguous()
-    )
-    lot, hit = wqt[..., 0], wqt[..., 1]
-    bt = torch.stack(
-        ((lot & 15) | ((hit & 15) << 4), ((lot >> 4) & 15) | (hit & 240)), dim=-1
-    ).reshape(-1)
-    del wqt, lot, hit
-    b = torch.cat([bm, bt], dim=0).view(e // 8, 2 * H // 64, D // 256, 8192).contiguous()
-    del bm, bt
-
-    sbm = (
-        w13_s[:, :, :256, :]
-        .reshape(e, 4, 8, 16, 20, 4, 2)
-        .permute(0, 1, 4, 2, 5, 3, 6)
-        .reshape(-1)
-    )
-    sbt = (
-        w13_s[:, :, 256:, :]
-        .reshape(e, 1, 4, 16, 20, 4, 2)
-        .permute(0, 1, 4, 2, 5, 3, 6)
-        .reshape(-1)
-    )
-    sb = torch.cat([sbm, sbt], dim=0).view(e // 8, 2 * H // 64, D // 256, 512).contiguous()
-    del sbm, sbt
-
-    w2q = (
-        w2_q.view(e, 64, 5, 2, 8, 9, 16)
-        .permute(0, 1, 5, 2, 4, 6, 3)
-        .contiguous()
-    )
-    lo2, hi2 = w2q[..., 0], w2q[..., 1]
-    db = (
-        torch.stack(
-            ((lo2 & 15) | ((hi2 & 15) << 4), ((lo2 >> 4) & 15) | (hi2 & 240)), dim=-1
-        )
-        .reshape(e // 8, D // 64, H // 256, 8192)
-        .contiguous()
-    )
-    del w2q, lo2, hi2
-
-    w2s = F.pad(w2_s, (0, 1), value=127).contiguous()
-    dsb = (
-        w2s.view(e, 64, 5, 16, 5, 2)
-        .permute(0, 1, 2, 4, 3, 5)
-        .reshape(e, 64, 800)
-        .contiguous()
-    )
-    del w2s
-    return b, sb, db, dsb
+    """Pack local TP8 slices without collectives."""
+    return _pack_sym288(w13_q, w13_s, w2_q, w2_s, 1, None)
 
 
 @torch.no_grad()
@@ -450,10 +389,8 @@ def _draft_nd_to_mx80(w: torch.Tensor, s: torch.Tensor) -> tuple[torch.Tensor, t
     e, n, kh = w.shape
     wu = w.view(torch.uint8)
     t = wu.view(e, n // 64, 4, 2, 8, kh // 128, 8, 16).permute(0, 1, 5, 6, 2, 4, 7, 3).contiguous()
-    lo, hi = t[..., 0].contiguous(), t[..., 1].contiguous()
-    even = (lo & 15) | ((hi & 15) << 4)
-    odd = ((lo >> 4) & 15) | (hi & 240)
-    b = torch.stack((even, odd), dim=-1).reshape(e, n, kh).contiguous()
+    b = _pack_mx4_pairs(t).view(e, n, kh)
+    del t
     sb = (
         s.view(e, n // 64, 4, 16, kh // 128, 4, 2)
         .permute(0, 1, 4, 2, 5, 3, 6)

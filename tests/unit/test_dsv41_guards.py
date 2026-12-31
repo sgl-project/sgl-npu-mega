@@ -428,6 +428,27 @@ class Dsv41DraftResourceTests(unittest.TestCase):
             for actual, expected in zip(zip(*shards), full):
                 self.assertTrue(torch.equal(torch.cat(actual, dim=2), expected))
 
+    def test_sym288_local_matches_all_to_all_send_order(self):
+        import torch
+        from sgl_npu_mega.models.dsv41_flash import weights
+
+        # Treat the eight destinations of one whole expert as eight separate local slices.
+        d, h = weights.D, weights.H
+        rng = torch.Generator().manual_seed(41)
+        full = [
+            torch.randint(0, 256, shape, generator=rng, dtype=torch.uint8)
+            for shape in ((1, 2, h, d // 2), (1, 2, h, d // 32), (1, d, h // 2), (1, d, h // 32))
+        ]
+        local = [torch.cat(x.chunk(8, dim=2), dim=0) for x in full]
+        with patch.object(weights.dist, "all_to_all_single", side_effect=lambda dst, src, group: dst.copy_(src)) as a2a:
+            packed = weights.redistribute_sym288(*full, group=object())
+            self.assertEqual(a2a.call_count, 6)
+            a2a.reset_mock()
+            expected = weights.pack_sym288_local(*local)
+            a2a.assert_not_called()
+        for actual, reference in zip(packed, expected):
+            self.assertTrue(actual.is_contiguous() and torch.equal(actual, reference))
+
     def test_mb_weights_published_once_after_complete_load(self):
         import torch
         from sgl_npu_mega.models.dsv41_flash import draft
