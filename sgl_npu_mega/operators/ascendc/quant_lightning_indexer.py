@@ -89,8 +89,6 @@ def pack_quant_lightning_indexer_params_list(  # pylint: disable=too-many-argume
         raise ValueError(f"tp_world={tp_world} must be 1 or 8")
     if not 0 <= tp_rank_i < tp_world_i:
         raise ValueError(f"tp_rank={tp_rank} out of [0, {tp_world_i})")
-    if tp_world_i == 8 and (windows is None or len(windows) != 8):
-        raise ValueError("tp_world=8 requires an 8-element windows sequence")
     out = [
         int(t),
         int(bs),
@@ -108,8 +106,7 @@ def pack_quant_lightning_indexer_params_list(  # pylint: disable=too-many-argume
         0, 0, 0,
     ]
     if tp_world_i == 8:
-        for w in windows:
-            u = int(w) & 0xFFFFFFFFFFFFFFFF
+        for u in abi4.norm_windows(windows, required=True):
             lo = u & 0xFFFFFFFF
             hi = (u >> 32) & 0xFFFFFFFF
             out.append(lo - 0x100000000 if lo >= 0x80000000 else lo)
@@ -118,7 +115,7 @@ def pack_quant_lightning_indexer_params_list(  # pylint: disable=too-many-argume
 
 
 def make_quant_lightning_indexer_params(*, device: Any = None, **kwargs: Any):
-    """Build contiguous ``[16]`` INT32 runtime parameter tensor for ``dsv41_quant_lightning_indexer``."""
+    """Build contiguous ``[16]`` or TP8 ``[32]`` INT32 runtime parameter tensor for ``dsv41_quant_lightning_indexer``."""
     import torch  # pylint: disable=import-outside-toplevel
 
     return torch.tensor(

@@ -97,6 +97,14 @@ class Dsv41Abi4DescriptorTests(unittest.TestCase):
         self.assertAlmostEqual(abi4.u32_to_f32(abi4.f32_to_u32(1e-6)), 1e-6, places=10)
         self.assertEqual(abi4.pack_u32_pair(0x11223344, 0x55667788), 0x5566778811223344)
 
+    def test_qli_tp8_rejects_incomplete_windows(self):
+        for wins in (None, _mock_windows()[:-1], [0, *_mock_windows()[1:]]):
+            with self.subTest(windows=wins), self.assertRaises(ValueError):
+                indexer_mod.pack_quant_lightning_indexer_params_list(
+                    t=6, bs=1, max_pages=1088, cmp_ratio=1, max_idx_pages=2176,
+                    tp_world=8, windows=wins,
+                )
+
     def test_indexer_param_and_manifest_contracts(self):
         q_p = indexer_mod.pack_quant_lightning_indexer_params_list(
             t=48, bs=8, max_pages=1088, cmp_ratio=2, max_idx_pages=2048, emit_candidates=False

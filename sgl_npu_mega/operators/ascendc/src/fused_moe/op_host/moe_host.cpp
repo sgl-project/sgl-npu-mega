@@ -54,6 +54,28 @@ namespace {
 
 using namespace tpot_mte;
 
+// AllReduce has no non-sentinel fallback. Only QLI can run unsharded.
+constexpr uint64_t kReduceEndBytes = uint64_t(dsv41_sent::mb64_rsag::kEndWords) * sizeof(uint32_t);
+static_assert(kReduceEndBytes >= kMb64EndBytes && kReduceEndBytes >= kEndBytesAll64);
+struct SentinelDomain {
+    uint32_t base, lanes, self, payload;
+    const char* name;
+
+    constexpr uint64_t end_bytes() const { return uint64_t(base + self + payload) * sizeof(uint32_t); }
+};
+constexpr SentinelDomain kDomains[] = {
+    {dsv41_sent::sb_attn::kBaseWords, dsv41_sent::sb_attn::kLanes,
+     dsv41_sent::sb_attn::kSelfWords, dsv41_sent::sb_attn::kPayloadWords, "sent_sb_attn"},
+    {dsv41_sent::sb_moe::kBaseWords, dsv41_sent::sb_moe::kLanes,
+     dsv41_sent::sb_moe::kSelfWords, dsv41_sent::sb_moe::kPayloadWords, "sent_sb_moe"},
+    {dsv41_sent::mb64::kBaseWords, dsv41_sent::mb64::kLanes,
+     dsv41_sent::mb64::kSelfWords, dsv41_sent::mb64::kPayloadWords, "sent_mb64"},
+    {dsv41_sent::mb64_rsag::kBaseWords, dsv41_sent::mb64_rsag::kLanes,
+     dsv41_sent::mb64_rsag::kSelfWords, dsv41_sent::mb64_rsag::kPayloadWords, "sent_mb64_rsag"},
+    {dsv41_sent::qli_s8::kBaseWords, dsv41_sent::qli_s8::kLanes,
+     dsv41_sent::qli_s8::kSelfWords, dsv41_sent::qli_s8::kPayloadWords, "sent_qli_s8"},
+};
+
 std::mutex g_lock;
 struct Context {
     HcclComm comm = nullptr;
@@ -61,9 +83,6 @@ struct Context {
     void* windows[kWorld] = {};
     void* stream = nullptr;
     uint64_t min_window_bytes = 0;
-    bool has_all64 = false;
-    bool has_mb64 = false;
-    bool has_sent = false;
 };
 Context g_ctx;
 
@@ -135,23 +154,12 @@ int checkStream() {
             return -10;
         }
     }
-    if (g_ctx.has_all64) {
-        const int rc_rs = checkSelfRs64();
-        if (rc_rs != 0) return rc_rs;
-        const int rc_fast = checkFlags64(kBaseWordsFast64, "fast64");
-        if (rc_fast != 0) return rc_fast;
-    }
-    if (g_ctx.has_sent) {
-        int rc = checkSelfSent(dsv41_sent::sb_attn::kBaseWords, dsv41_sent::sb_attn::kLanes, "sent_sb_attn");
-        if (rc != 0) return rc;
-        rc = checkSelfSent(dsv41_sent::sb_moe::kBaseWords, dsv41_sent::sb_moe::kLanes, "sent_sb_moe");
-        if (rc != 0) return rc;
-        rc = checkSelfSent(dsv41_sent::mb64::kBaseWords, dsv41_sent::mb64::kLanes, "sent_mb64");
-        if (rc != 0) return rc;
-        rc = checkSelfSent(dsv41_sent::mb64_rsag::kBaseWords, dsv41_sent::mb64_rsag::kLanes, "sent_mb64_rsag");
-        if (rc != 0) return rc;
-        rc = checkSelfSent(dsv41_sent::qli_s8::kBaseWords, dsv41_sent::qli_s8::kLanes, "sent_qli_s8");
-        if (rc != 0) return rc;
+    CHECK(checkSelfRs64());
+    CHECK(checkFlags64(kBaseWordsFast64, "fast64"));
+    for (const auto& domain : kDomains) {
+        if (domain.end_bytes() <= g_ctx.min_window_bytes) {
+            CHECK(checkSelfSent(domain.base, domain.lanes, domain.name));
+        }
     }
     return 0;
 }
@@ -191,32 +199,14 @@ extern "C" int v41_init(void* comm, int rank, int world, void* stream) {
         CHECK(aclrtMemsetAsync(mb64_flags, bytes - kMb64BaseWords * sizeof(uint32_t),
                                0, kMb64FlagsWords * sizeof(uint32_t), stream));
     }
-    if (bytes >= dsv41_sent::kSentEndBytes) {
-        auto init_sent_domain = [&](uint32_t base_w, uint32_t self_w, uint32_t pay_w) -> int {
-            auto* win_u32 = static_cast<uint32_t*>(next.windows[rank]);
-            CHECK(aclrtMemsetAsync(win_u32 + base_w,
-                                   bytes - uint64_t(base_w) * sizeof(uint32_t),
-                                   0, uint64_t(self_w) * sizeof(uint32_t), stream));
-            CHECK(aclrtMemsetAsync(win_u32 + base_w + self_w,
-                                   bytes - uint64_t(base_w + self_w) * sizeof(uint32_t),
-                                   0xFF, uint64_t(pay_w) * sizeof(uint32_t), stream));
-            return 0;
-        };
-        CHECK(init_sent_domain(dsv41_sent::sb_attn::kBaseWords,
-                               dsv41_sent::sb_attn::kSelfWords,
-                               dsv41_sent::sb_attn::kPayloadWords));
-        CHECK(init_sent_domain(dsv41_sent::sb_moe::kBaseWords,
-                               dsv41_sent::sb_moe::kSelfWords,
-                               dsv41_sent::sb_moe::kPayloadWords));
-        CHECK(init_sent_domain(dsv41_sent::mb64::kBaseWords,
-                               dsv41_sent::mb64::kSelfWords,
-                               dsv41_sent::mb64::kPayloadWords));
-        CHECK(init_sent_domain(dsv41_sent::mb64_rsag::kBaseWords,
-                               dsv41_sent::mb64_rsag::kSelfWords,
-                               dsv41_sent::mb64_rsag::kPayloadWords));
-        CHECK(init_sent_domain(dsv41_sent::qli_s8::kBaseWords,
-                               dsv41_sent::qli_s8::kSelfWords,
-                               dsv41_sent::qli_s8::kPayloadWords));
+    auto* win = static_cast<uint32_t*>(next.windows[rank]);
+    for (const auto& domain : kDomains) {
+        const uint32_t payload_base = domain.base + domain.self;
+        if (domain.end_bytes() > bytes) continue;
+        CHECK(aclrtMemsetAsync(win + domain.base, bytes - domain.base * sizeof(uint32_t),
+                               0, domain.self * sizeof(uint32_t), stream));
+        CHECK(aclrtMemsetAsync(win + payload_base, bytes - payload_base * sizeof(uint32_t),
+                               0xFF, domain.payload * sizeof(uint32_t), stream));
     }
     CHECK(aclrtSynchronizeStream(stream));
 
@@ -260,13 +250,14 @@ extern "C" int v41_init(void* comm, int rank, int world, void* stream) {
         if (!valid(next.windows[peer], n)) return report("remote buffer", -5);
         if (n < next.min_window_bytes) next.min_window_bytes = n;
     }
-    next.has_all64 = (next.min_window_bytes >= kEndBytesAll64);
-    next.has_mb64  = (next.min_window_bytes >= kMb64EndBytes);
-    next.has_sent  = (next.min_window_bytes >= dsv41_sent::kSentEndBytes);
-    if (!next.has_sent && next.rank == 0u) {
-        std::fprintf(stderr, "v41 mega_tp8_tp8 WARNING: HCCL window %.2f MiB < %.2f MiB required for sentinel domains\n",
-                     double(next.min_window_bytes) / (1024.0 * 1024.0),
-                     double(dsv41_sent::kSentEndBytes) / (1024.0 * 1024.0));
+    // Decide after every rank has acquired the channels, before publishing any pointers.
+    if (next.min_window_bytes < kReduceEndBytes) {
+        if (next.rank == 0u) {
+            std::fprintf(stderr, "v41_init: TP8 HCCL window %llu bytes, AllReduce requires at least %llu bytes\n",
+                         static_cast<unsigned long long>(next.min_window_bytes),
+                         static_cast<unsigned long long>(kReduceEndBytes));
+        }
+        return -13;
     }
     g_ctx = next;
     return 0;
@@ -274,12 +265,12 @@ extern "C" int v41_init(void* comm, int rank, int world, void* stream) {
 
 extern "C" int v41_has_mb64() {
     std::lock_guard<std::mutex> guard(g_lock);
-    return (g_ctx.comm && g_ctx.has_mb64) ? 1 : 0;
+    return g_ctx.comm ? 1 : 0;
 }
 
 extern "C" int v41_has_sent() {
     std::lock_guard<std::mutex> guard(g_lock);
-    return (g_ctx.comm && g_ctx.has_sent) ? 1 : 0;
+    return g_ctx.comm && g_ctx.min_window_bytes >= dsv41_sent::kSentEndBytes ? 1 : 0;
 }
 
 extern "C" int project_ffn_tp8_bf16(void** ptr, unsigned rows, unsigned rank,
@@ -290,10 +281,9 @@ extern "C" int project_ffn_tp8_bf16(void** ptr, unsigned rows, unsigned rank,
     if (!g_ctx.comm) return report("not initialized", -6);
     if (rank != g_ctx.rank) return report("rank mismatch", -7);
     if (!ptr || !ptr[23]) return report("null out", -8);
-    if (!g_ctx.has_all64) return report("HCCL window < 2.54 MiB for 64-lane mega_tp8_tp8", -12);
     const auto first = reinterpret_cast<uintptr_t>(ptr[23]);
     const auto base = reinterpret_cast<uintptr_t>(g_ctx.windows[g_ctx.rank]);
-    if (first < base + kEndBytesAll64 && base < first + size_t(rows) * kRow * sizeof(float))
+    if (first < base + g_ctx.min_window_bytes && base < first + size_t(rows) * kRow * sizeof(float))
         return report("window alias", -8);
     g_ctx.stream = stream;
     CHECK(mega_tp8_launch_comm_bf16(ptr, rows, rank, temp, scale, eps, rms, g_ctx.windows, stream));

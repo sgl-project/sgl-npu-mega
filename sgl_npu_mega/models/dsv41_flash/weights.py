@@ -877,6 +877,8 @@ class Dsv41DirectReduce:
         self._destroy.restype = ct.c_int
 
         self.moe_lib = ct.CDLL(str(moe_so))
+        if not hasattr(self.moe_lib, "v41_has_sent"):
+            raise RuntimeError("Rebuild libmoe.so with sentinel support before using these BladeRT kernels")
         self._init = self.moe_lib.v41_init
         self._init.argtypes = [_PTR, ct.c_int, ct.c_int, _PTR]
         self._init.restype = ct.c_int
@@ -907,6 +909,8 @@ class Dsv41DirectReduce:
 
         rc = self._init(self._comm, self.rank, WORLD, bound_stream)
         if rc != 0:
+            self._destroy(self._comm)
+            self._comm = _PTR()
             raise RuntimeError(f"v41_init failed ({rc})")
         atexit.register(self.close)
         torch.npu.synchronize()
@@ -926,13 +930,9 @@ class Dsv41DirectReduce:
             self.has_mb64 = bool(has_mb64_fn())
         else:
             self.has_mb64 = False
-        has_sent_fn = getattr(self.moe_lib, "v41_has_sent", None)
-        if has_sent_fn is not None:
-            has_sent_fn.argtypes = []
-            has_sent_fn.restype = ct.c_int
-            self.has_sent = bool(has_sent_fn())
-        else:
-            self.has_sent = False
+        self.moe_lib.v41_has_sent.argtypes = []
+        self.moe_lib.v41_has_sent.restype = ct.c_int
+        self.has_sent = bool(self.moe_lib.v41_has_sent())
 
     def windows(self) -> tuple[int, Any]:
         return self.rank, self._win_arr
