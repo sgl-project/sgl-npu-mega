@@ -1,8 +1,9 @@
 # SGLang-NPU-Mega
 
 Ascend NPU MegaKernels for [SGLang](https://github.com/sgl-project/sglang).
-The plugin uses BladeRT to capture and replay graphs for small-batch target
-decode, speculative verification and NextN draft decode.
+The plugin accelerates small-batch target decode, speculative verification, and
+draft decode on Ascend 950 using BladeRT graph sessions (GLM-5.3/5.2) and
+native AscendC megakernels (DeepSeek-V4.1-Flash + DSPARK).
 
 Start SGLang with `--enable-npu-megakernel` to enable the plugin. SGLang
 handles prefill, draft extend, sampling and token acceptance. If a batch has
@@ -13,9 +14,13 @@ no matching MegaKernel graph, SGLang uses its native execution path.
 | Model | NPU | Parallelism | Batch size | Covered steps |
 | --- | --- | --- | --- | --- |
 | GLM-5.3, GLM-5.2 (ModelSlim W4A8) | Ascend 950 | TP8 | 1–16 | Target decode and verify, fused or stepwise NextN draft decode |
+| DeepSeek-V4.1-Flash (MXFP4/MXFP8 + DSPARK-5) | Ascend 950 | TP8 | 1–8 | Target verify/decode and DSPARK draft decode via 0-break 1-segment BladeRT GraphUnits (27 self-owned AscendC ABI-4 `.o` kernels) |
 
-Both models use an `fp8_e4m3` KV cache with a page size of 128. NextN supports
-3, 5 or 7 MTP steps. Fused draft decode requires top-k 1.
+GLM-5.3/5.2 use an `fp8_e4m3` KV cache with a page size of 128 and 3, 5 or 7
+MTP steps (fused draft decode requires top-k 1). DeepSeek-V4.1-Flash uses
+native FP8/FP4 weights with page size 128, DSPARK block size 5 (default), and
+plugin-side Pure-TP8 compatibility hooks (`integration/mxfp4_pad.py`) requiring
+no extra SGLang patches beyond PR #51708.
 
 ## Installation
 
@@ -68,10 +73,15 @@ PYTHON="$(command -v python3)" bash scripts/build.sh
 cd ..
 ```
 
-The script compiles the AscendC operators, installs and verifies the plugin,
-and saves the wheel under `dist/sgl_npu_mega-*.whl`. For a clean rebuild, run
-`bash scripts/build.sh -c` from the repository root. If you set
-`SGLANG_PLUGINS`, include `npu_megakernel` in the list.
+The script compiles both the GLM-5.3 AscendC operators and the DeepSeek-V4.1-Flash
+runtime support libraries (`output/ascendc/fused_ops/lib*.so`: 4 shared libraries
+for UB_MEM IPC windows, eager prefill MoE, extend cache-loc, and OpCommand queue
+drain, bundled into `sgl_npu_mega/operators/runtime/fused_ops/` inside the wheel)
+plus all 27 self-owned AscendC ABI-4 native `.o` kernels
+(`output/ascendc/kernels/dsv41_*.o`) for BladeRT 1-segment execution,
+installs and verifies the plugin, and saves the wheel under `dist/sgl_npu_mega-*.whl`. For a
+clean rebuild, run `bash scripts/build.sh -c` from the repository root. If you
+set `SGLANG_PLUGINS`, include `npu_megakernel` in the list.
 
 ## Quick start
 
@@ -110,8 +120,19 @@ Or use the launch helper (`mega_spec_fused_draft` is the default mode; pass
 `launch.sh` passes `--disable-radix-cache` for isolated cold-start runs):
 
 ```bash
+# GLM-5.3 (ModelSlim W4A8 + NextN MTP7)
 MODEL=/path/to/GLM-5.3-W4A8 bash scripts/launch.sh mega_spec_fused_draft
+
+# DeepSeek-V4.1-Flash (MXFP4/MXFP8 + DSPARK-5 + BladeRT 1-segment GraphUnit)
+MODEL=/path/to/DeepSeek-V4.1-Flash MAX_RUNNING_REQUESTS=8 CUDA_GRAPH_BS=1,2,4,8 \
+  bash scripts/launch.sh mega_spec_no_fuse_draft
 ```
+
+`scripts/launch.sh` auto-detects `dsv41_flash` from `$MODEL/config.json`,
+selects `--speculative-algorithm DSPARK`, enables the DeepSeek-V4.1-Flash
+megakernel environment defaults for MegaKernel modes (while keeping
+`sglang_spec` clean), and caches packed TP8 target weights in
+`SGLANG_NPU_DSV41_PACK_CACHE` to speed up subsequent startups.
 
 ## Testing
 
@@ -122,8 +143,12 @@ python3 scripts/ci/unit_tests.py
 # Device operator tests (requires Ascend 950 + CANN + bladert)
 DEVICE_ID=0 python3 -m unittest discover -s tests/operators -p 'test_native_*.py' -v
 
-# Server smoke test (requires checkpoint + 8x Ascend 950)
+# DeepSeek-V4.1-Flash BladeRT ABI-4 descriptor, DAG, and artifact checks
+python3 tests/operators/test_dsv41_bladert_ops.py --npu
+
+# Server smoke tests (requires checkpoint + 8x Ascend 950)
 MODEL=/path/to/GLM-5.3-W4A8 python3 -m pytest tests/e2e/test_glm53_server.py -v
+MODEL=/path/to/DeepSeek-V4.1-Flash python3 -m pytest tests/e2e/test_dsv41_flash_server.py -v
 ```
 
 ## Directory structure
@@ -131,18 +156,20 @@ MODEL=/path/to/GLM-5.3-W4A8 python3 -m pytest tests/e2e/test_glm53_server.py -v
 ```text
 sgl-npu-mega/
 ├── sgl_npu_mega/
-│   ├── integration/          # binding, graph_backend, draft, policy, routing, arg_gate, pd_decode, tensor_bind, supported_models, env
-│   ├── models/glm52/         # GLM-5.3/5.2 target & NextN: spec, build, adapter, sglang_bridge, model/layers, MTP graph & runtime
+│   ├── integration/          # binding, graph_backend, draft, policy, routing, arg_gate, mxfp4_pad, pd_decode, tensor_bind, supported_models, env
+│   ├── models/
+│   │   ├── glm52/            # GLM-5.3/5.2 target & NextN: spec, build, adapter, sglang_bridge, model/layers, MTP graph & runtime
+│   │   └── dsv41_flash/      # DeepSeek-V4.1-Flash + DSPARK: spec, bridge, graph_strategy, weights, target, draft, pack_cache
 │   ├── layers/               # communicator, layernorm, linear, moe, quant_linear
 │   ├── operators/
 │   │   ├── native/           # CANN TiledOperator contracts for serving capture
 │   │   ├── collectives/      # SDK / P2P AllReduce and CCU AllGather capture bindings
-│   │   └── ascendc/          # hand-written AscendC kernels (moe_init_routing, pack_scatter_dsa_c8_kv)
+│   │   └── ascendc/          # Per-operator AscendC kernels under src/<op>/{op_host,op_kernel}/ (unified CMake build)
 │   └── paths.py              # operator payload resolution (wheel payload / output/ascendc)
 ├── scripts/                  # build.sh, launch.sh, set_env.sh, ci/unit_tests.py
 ├── tests/                    # unit/ (CPU gate), operators/ (device), e2e/ (server smoke)
 ├── docs/                     # architecture and environment variable reference
-└── report/                   # GLM-5.3 verification report
+└── report/                   # GLM-5.3 and DeepSeek-V4.1-Flash verification reports
 ```
 
 ## Documentation
@@ -150,6 +177,7 @@ sgl-npu-mega/
 - [Architecture, plugin boundary and mixed-graph backend](docs/architecture.md)
 - [Environment variables](docs/envs_list.md)
 - [GLM-5.3 accuracy and performance report](report/glm53-megakernel-test-report.md)
+- [DeepSeek-V4.1-Flash accuracy and performance report](report/dsv41-flash-megakernel-test-report.md)
 
 ## License
 

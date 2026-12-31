@@ -27,25 +27,70 @@ def _session_warmup_count() -> int:
     return max(0, env_int("SGLANG_NPU_MK_SESSION_WARMUP_COUNT", default=1))
 
 
+class GraphStrategy:
+    """Optional model-specific graph capture/replay strategy for ``MegaGraphBackend``."""
+
+    def capture_one(
+        self, backend, shape_key, forward_fn, capture_inputs=None, post_warmup_hook=None
+    ):
+        return backend.capture_native(
+            shape_key, forward_fn, capture_inputs, post_warmup_hook
+        )
+
+    def can_run(self, backend, forward_batch, shape_key):
+        return backend.can_run_native(forward_batch, shape_key)
+
+    def replay(self, backend, shape_key, static_forward_batch, **kwargs):
+        return backend.replay_native(shape_key, static_forward_batch, **kwargs)
+
+    def cleanup(self, backend):
+        del backend
+
+
 class MegaGraphBackend(NPUCudaGraphBackend):
     """Own native fallback and MK Sessions; the model bridge owns their graph ABI.
 
     The bridge prepares capture inputs before recording and stages live inputs
-    only when replaying a Session selected by the dispatcher.
+    only when replaying a Session selected by the dispatcher. Models may also
+    supply a :class:`GraphStrategy` that owns capture, readiness, replay, and
+    cleanup while sharing the host runner lifecycle.
     """
 
-    def __init__(self, runner, npu_binding):
+    _strategy = None
+
+    def __init__(self, runner, npu_binding, *, strategy=None):
         super().__init__(runner)
         self.npu_binding = npu_binding
+        self._strategy = strategy
         self._sessions = {}
         self._short_sessions = {}
         self._step_sessions = {}
         self._session_seed_topk = {}
         self._output_copies = {}
 
+    def capture_native(
+        self, shape_key, forward_fn, capture_inputs=None, post_warmup_hook=None
+    ):
+        """Delegate directly to the host ``NPUCudaGraphBackend.capture_one``."""
+        return super().capture_one(
+            shape_key, forward_fn, capture_inputs, post_warmup_hook
+        )
+
+    def can_run_native(self, forward_batch, shape_key):
+        """Delegate directly to the host ``NPUCudaGraphBackend.can_run``."""
+        return super().can_run(forward_batch, shape_key)
+
+    def replay_native(self, shape_key, static_forward_batch, **kwargs):
+        """Delegate directly to the host ``NPUCudaGraphBackend.replay``."""
+        return super().replay(shape_key, static_forward_batch, **kwargs)
+
     def capture_one(
         self, shape_key, forward_fn, capture_inputs=None, post_warmup_hook=None
     ):
+        if self._strategy is not None:
+            return self._strategy.capture_one(
+                self, shape_key, forward_fn, capture_inputs, post_warmup_hook
+            )
         started = perf_counter()
         memory_before = self._device_module.memory_allocated()
         capture_native = partial(
@@ -359,7 +404,14 @@ class MegaGraphBackend(NPUCudaGraphBackend):
             return "draft_decode"
         return "draft_decode_step"
 
+    def can_run(self, forward_batch, shape_key):
+        if self._strategy is not None:
+            return self._strategy.can_run(self, forward_batch, shape_key)
+        return self.can_run_native(forward_batch, shape_key)
+
     def replay(self, shape_key, static_forward_batch, **kwargs):
+        if self._strategy is not None:
+            return self._strategy.replay(self, shape_key, static_forward_batch, **kwargs)
         if self.npu_binding.role == "target" and static_forward_batch is not None:
             batch = static_forward_batch
             # SGLang can pad to the capture bucket. MK stages the live batch.
@@ -498,6 +550,8 @@ class MegaGraphBackend(NPUCudaGraphBackend):
         return self._replay_session(unit, batch, mode="draft_decode_step")
 
     def cleanup(self):
+        if self._strategy is not None:
+            self._strategy.cleanup(self)
         if self._sessions or self._short_sessions or self._step_sessions:
             self._device_module.synchronize()
             for sessions in (

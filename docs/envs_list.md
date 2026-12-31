@@ -6,7 +6,7 @@ Runtime and build environment variables read or enforced by `sgl-npu-mega`.
 
 | Variable | Default | Reader | Description |
 | --- | --- | --- | --- |
-| `SGLANG_NPU_MK_DRAFT_DECODE` | `1` | `integration/policy.py` | Enable MegaKernel execution for NextN draft (boolean via `env_flag(..., strict=True)`; must be enabled when fused draft is enabled). |
+| `SGLANG_NPU_MK_DRAFT_DECODE` | `1` | `integration/policy.py`, `models/dsv41_flash/` | Enable MegaKernel execution for NextN / DSPARK draft (boolean via `env_flag(..., strict=True)`; must be enabled when fused draft is enabled). |
 | `SGLANG_NPU_FUSE_DRAFT_DECODE` | `1` | `integration/policy.py` | Fused whole-round draft when true, stepwise single-step draft when false (boolean via `env_flag(..., strict=True)`). |
 | `SGLANG_NPU_MK_TP_VOTE` | `replicated` | `integration/binding.py` | Per-step TP vote policy (`replicated`, `auto`, or `always`; parsed via `env_choice`, PD decode forces `always`). |
 | `SGLANG_NPU_MK_STAGE_PREWARM` | `1` | `integration/graph_backend.py` | Prewarm serving metadata staging after capture (boolean via `env_flag(..., default=True)`). |
@@ -30,7 +30,26 @@ Runtime and build environment variables read or enforced by `sgl-npu-mega`.
 | `MK_DISABLE_MEMORY_REUSE` | Unset | `bladert` | Set to `1` to disable intra-graph/workspace memory reuse. |
 | `MK_LOG_PATH` | Unset | `bladert` | Host C++ runtime `PK_ERR` log path (split per PID). |
 
-## 3. Troubleshooting and audit (off by default)
+## 3. DeepSeek-V4.1-Flash fused AscendC megakernels
+
+`scripts/launch.sh` enables the DeepSeek-V4.1-Flash megakernel and DSPARK serving
+defaults for `dsv41_flash` MegaKernel modes while leaving `sglang_spec` untouched.
+Every switch can be overridden in the environment.
+
+| Variable | Default | Reader | Description |
+| --- | --- | --- | --- |
+| `SGLANG_NPU_DSV41_LIB_DIR` | Auto (wheel `operators/runtime/fused_ops`, then `output/ascendc/fused_ops`) | `models/dsv41_flash/weights.py` | Override directory containing compiled DeepSeek-V4.1-Flash runtime `lib*.so` libraries (`libmoe.so`, `libmoe_mb.so`, `libpa_kv_bridge.so`, `libdsv41_opcmd.so`). |
+| `SGLANG_NPU_DSV41_PACK_CACHE` | Auto (`>=320 GiB` free: sibling -> `~/.cache` -> `/tmp`) | `models/dsv41_flash/pack_cache.py` | Per-rank disk cache directory for packed TP8 target weights (`0`/`off`/`false` disables caching; automatic mode disables writes when all candidates lack free space while reusing valid caches read-only; explicit paths override space selection). |
+| `SGLANG_NPU_SHARE_DSPARK_GRAPH_POOL` | `0` (`launch.sh`) | `models/dsv41_flash/bridge.py` | Must be `0` for DeepSeek-V4.1-Flash admission because SGLang #59147 pool sharing reverses Target/Draft capture order. |
+| `DSPARK_BLOCK_SIZE` | Checkpoint or `5` | `scripts/launch.sh` | DSPARK speculative block size (gamma); sets `--speculative-dspark-block-size` and verify window `gamma + 1`. |
+| `SGLANG_NPU_DSV41_BLADERT_TARGET` | `1` | `models/dsv41_flash/graph_strategy.py` | Enable 0-break 1-segment BladeRT execution for 40L Target Verify (`BS=1,2,4,8`); set `0` to fall back to native NPUGraph. |
+| `SGLANG_NPU_DSV41_BLADERT_DRAFT` | `1` | `models/dsv41_flash/graph_strategy.py` | Enable 0-break 1-segment BladeRT execution for 3-Stage DSPARK Draft (`BS=1,2,4,8`); set `0` to fall back to native NPUGraph. |
+| `SGLANG_NPU_DSV41_BLADERT_TARGET_MIN_BS` | `1` | `models/dsv41_flash/target.py` | Minimum batch size routed to BladeRT Target Verify (default `1` covers all `BS=1..8`). |
+| `SGLANG_NPU_DSV41_BLADERT_DRAFT_MIN_BS` | `1` | `models/dsv41_flash/draft.py` | Minimum batch size routed to BladeRT DSPARK Draft (default `1` covers all `BS=1..8`). |
+| `SGLANG_NPU_DSV41_BLADERT_SYNC_ALL` | `1` | `models/dsv41_flash/{target,draft}.py` | Emit inter-node synchronization across native ABI-4 nodes inside BladeRT `GraphUnit`. |
+| `MK_DRAFT_NATIVE_DIR` | Auto (`output/ascendc/kernels`) | `operators/ascendc/_dsv41_abi4.py` | Override directory containing compiled BladeRT native ABI-4 `dsv41_*.o` kernel ELFs. |
+
+## 4. Troubleshooting and audit (off by default)
 
 Do not enable these switches during latency benchmarks or production serving:
 
@@ -41,13 +60,13 @@ Do not enable these switches during latency benchmarks or production serving:
 | `MK_VOTE_TIMING` | Unset | `integration/routing.py` | Logs TP vote `all_reduce` duration (read once at import). |
 | `MK_GLM52_MTP_DEBUG` | Unset | `models/glm52/glm5_2_mtp_graph.py` | Prints `ForwardBatchInfo` shape fingerprints during MTP graph capture. |
 
-## 4. Build, launch, and test scripts
+## 5. Build, launch, and test scripts
 
 | Script | Variables |
 | --- | --- |
 | `scripts/build.sh` | `PYTHON`, `JOBS`, `ENABLE_PRE_DISPATCH`, `ENABLE_PLATFORM_A5` |
 | `scripts/set_env.sh` | `CANN_DIR`, `ASCEND_TOOLKIT_HOME`, `SG`, `ARCH_PREFIX`, `PYTHONPATH`, `SCHEDULING_MODE` |
-| `scripts/launch.sh` | `MODEL` (required), `STEPS`, `MEM`, `CONTEXT_LENGTH`, `HOST`, `PORT`, `PYTHON`, `MAX_RUNNING_REQUESTS`, `CUDA_GRAPH_BS` |
-| `tests/operators` / `tests/e2e` | `DEVICE_ID`, `MODEL`, `SGLANG_NPU_MEGA_HOST_CONTRACT` |
+| `scripts/launch.sh` | `MODEL` (required), `MODEL_PROFILE`, `SPECULATIVE_ALGORITHM`, `DSPARK_BLOCK_SIZE`, `STEPS`, `MEM`, `CONTEXT_LENGTH`, `HOST`, `PORT`, `PYTHON`, `MAX_RUNNING_REQUESTS`, `CUDA_GRAPH_BS` |
+| `tests/operators` / `tests/e2e` | `DEVICE_ID`, `MODEL`, `E2E_MODE`, `SGLANG_NPU_MEGA_HOST_CONTRACT` |
 
 Boolean switches in `sgl-npu-mega` are parsed uniformly via `sgl_npu_mega.integration.env.env_flag` (`1/true/yes/y/on` and `0/false/no/n/off`; empty values count as unset). Integer switches use `env_int`, and enum switches (`SGLANG_NPU_MK_TP_VOTE`) use `env_choice`.

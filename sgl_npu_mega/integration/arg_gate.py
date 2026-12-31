@@ -110,6 +110,13 @@ def _warn_once(failures) -> None:
 def _around(server_args, previous) -> None:
     """Run the host step, then warn about a configuration the megakernel cannot run."""
     previous(server_args)
+    architectures = _architectures(server_args)
+    if architectures and not any(name.startswith("DeepseekV4") for name in architectures):
+        # Non-DSV4 models (e.g. GLM-5.3) never load DSV4 attention/quant helpers;
+        # drop the lazy meta_path finder so it does not stay installed globally.
+        from .mxfp4_pad import uninstall_finder
+
+        uninstall_finder()
     try:
         failures = _failures(server_args)
     except Exception:

@@ -1,0 +1,2349 @@
+#pragma once
+#include "../op_host/dspark_draft_tail_tiling.h"
+
+// NOTE: NO `const` on `__gm__` pointers in `__global__` functions!
+// 1. `ag_verifier_epilogue_{local,mte}_k` (7 -> 1 single `32-MIX` launch, AIV `.text <= 15 KiB << 32 KiB`):
+// Fuses `head_input` (T=6, mHC final combine + RMSNorm + overlapped AIC Tile-0 preload)
+// + `head_top1_mx8` (Tile-1 preload + 2-stage Coarse-MXFP8 Top-2/blk -> 4*T Exact-BF16 Re-Score)
+// + `1-AIV` lane-0 MTE `[T, 2]` FP32 AllGather (`stamp[1] = status` sticky!) + NaN-exact `pick`
+// + `spec_decide` + coherent 64-AIV `graph_journal_commit` + `spec_publish` (tokens).
+// 2. `ag_draft_tail_{local,mte}_k` (14-15 baseline / 4-5 native launches -> 1 single `32-MIX` launch):
+// Fuses `draft_head_input` (B_in=5, B_out=steps) + `draft_logits_f32_mx8` + 100% L1-resident 32-AIC
+// Cube `steps`-step Markov + lane-0 32B MTE AllGather + optional `block [1, 1+steps] = cat(token, proposed)`.
+
+// Common constants, workspace layout, 96-subblock rendezvous, DCache helpers,
+// and Lane-0 MTE UB_MEM AllGather primitives (preserving sticky `stamp[1] = status`)
+
+#include "c_api/asc_simd.h"
+#include "simd_common.h"
+#include "sync_common.h"
+
+#ifndef V41_EPI_MTE_POLL_LIMIT
+#define V41_EPI_MTE_POLL_LIMIT 8388608u
+#endif
+
+namespace ag_epilogue {
+
+
+using MXCode = fp8_e4m3fn_t;
+using MX4Code = fp4x2_e2m1_t;
+using MXScale = fp8_e8m0_t;
+
+constexpr uint16_t kSyncTailAivInter    = 4u;   // remapped off BladeRT-reserved 14 (St0a->0b & St3 Sub3A->3B)
+constexpr uint16_t kSyncTailSt0Intra    = 4u;   // remapped off BladeRT-reserved 12 (St0b->St1; sub1 = 20)
+constexpr uint16_t kSyncTailSt0InterAic = 5u;   // remapped off BladeRT-reserved 11 (St0b->St1 AIC inter)
+constexpr uint16_t kSyncTailSt1ToSt3    = 5u;   // remapped off BladeRT-reserved 13 (St1->St3; sub1 = 21)
+
+#define EPI_FENCE(src, dst, ev) do { \
+    asc_sync_notify(src, dst, ev); \
+    asc_sync_wait(src, dst, ev); \
+} while (0)
+
+__aicore__ inline void epilogue_rendezvous() { dsv41::rendezvous<11u, false>(); }
+
+__simd_callee__ inline vector_float epi_bf16_rne(vector_float x, vector_bool mask) {
+    return dsv41::bf16_rne(x, mask);
+}
+
+using dsv41::winner_rank8_strided_ub;
+
+
+// 1-AIV (pid == 0) Lane-0 32B-piggybacked [1, 2] FP32 MTE exchange for Markov chain steps.
+__aicore__ inline int64_t mte_lane0_exchange_pair1_step(
+        float local_val, float local_id, unsigned rank, __gm__ uint32_t** wins,
+        __ubuf__ uint32_t* seen, __ubuf__ uint32_t* stamp,
+        uint32_t& cur_epoch, uint32_t& sticky_status, bool write_self_now) {
+    __gm__ uint32_t* self = wins[rank] + rank * kSlotWords;
+    const uint64_t saved_ctrl = asc_get_ctrl();
+    asc_set_ctrl(saved_ctrl & ~(1ULL << 49));
+
+    const uint32_t status = sticky_status;
+    const uint32_t epoch = status ? cur_epoch : (cur_epoch + 1u);
+    cur_epoch = epoch;
+    const uint32_t bank = epoch & 1u;
+    const unsigned inbox = bank * kTableWords;
+
+    union { float f; uint32_t u; } uv, ui;
+    uv.f = local_val;
+    ui.f = local_id;
+    stamp[0] = epoch;
+    stamp[1] = status;
+    stamp[2] = uv.u;
+    stamp[3] = ui.u;
+    for (unsigned j = 4u; j < kSlotWords; ++j) stamp[j] = 0u;
+
+    unsigned missing = 0u;
+    if (status == 0u) {
+        EPI_FENCE(PIPE_S, PIPE_MTE3, EVENT_ID3);
+        for (unsigned k = 0u; k < kWorld - 1u; ++k) {
+            const unsigned dst = (rank + 1u + k) & (kWorld - 1u);
+            asc_copy_ub2gm_align(wins[dst] + inbox + rank * kSlotWords, stamp, 32u);
+        }
+        if (write_self_now) {
+            asc_copy_ub2gm_align(self, stamp, 32u);
+        }
+        EPI_FENCE(PIPE_MTE3, PIPE_MTE2, EVENT_ID3);
+        for (unsigned tries = 0u; tries < V41_EPI_MTE_POLL_LIMIT; ++tries) {
+            asc_copy_gm2ub_align(seen, wins[rank] + inbox, kTableWords * 4u);
+            EPI_FENCE(PIPE_MTE2, PIPE_S, EVENT_ID3);
+            missing = 0u;
+            for (unsigned s = 0u; s < kWorld; ++s) {
+                if (s != rank && seen[s * kSlotWords] != epoch) missing |= (1u << s);
+            }
+            if (!missing) break;
+            EPI_FENCE(PIPE_S, PIPE_MTE2, EVENT_ID3);
+        }
+        if (missing) {
+            sticky_status = 0x7fc00100U | missing;
+            stamp[1] = sticky_status;
+            EPI_FENCE(PIPE_S, PIPE_MTE3, EVENT_ID3);
+            asc_copy_ub2gm_align(self, stamp, 32u);
+            asc_sync_pipe(PIPE_ALL);
+        }
+    } else if (write_self_now) {
+        EPI_FENCE(PIPE_S, PIPE_MTE3, EVENT_ID3);
+        asc_copy_ub2gm_align(self, stamp, 32u);
+    }
+
+    float best = -3.402823466e38f;
+    bool has_best = false;
+    int64_t win_id = static_cast<int64_t>(static_cast<int32_t>(local_id));
+    for (unsigned s = 0u; s < kWorld; ++s) {
+        float sc = local_val;
+        float gid = local_id;
+        if (s != rank && status == 0u && !missing) {
+            union { float f; uint32_t u; } rv, ri;
+            rv.u = seen[s * kSlotWords + 2u];
+            ri.u = seen[s * kSlotWords + 3u];
+            sc = rv.f;
+            gid = ri.f;
+        }
+        if (sc != sc) {
+            win_id = static_cast<int64_t>(static_cast<int32_t>(gid));
+            break;
+        }
+        if (!has_best || sc > best) {
+            best = sc;
+            win_id = static_cast<int64_t>(static_cast<int32_t>(gid));
+            has_best = true;
+        }
+    }
+    asc_set_ctrl(saved_ctrl);
+    return win_id;
+}
+
+} // namespace ag_epilogue
+// Stage 1 of Verifier Epilogue & Draft Tail Megakernels:
+// 64-AIV mHC Final Expand + Collapse + RMSNorm (`head_input`, 1 <= B <= 9, D = 5120)
+// OVERLAPPED with 32-AIC L1 Preload of MXFP8 Vocab Head Tile 0 (5.28 MB)!
+
+namespace ag_epilogue {
+
+// Auto-detects packed [ws 5120 B | wb 163840 B] (when sb_mx == nullptr || sb_mx == b_mx)
+// vs separate (b_mx [nt, 163840], sb_mx [nt, 5120]) so BOTH weight packers work seamlessly!
+__aicore__ inline void aic_load_mx8_half_a(__cbuf__ uint8_t* half_a_dst,
+                                           __gm__ uint8_t* b_mx, __gm__ uint8_t* sb_mx, unsigned tile_idx) {
+    constexpr uint64_t SBBytes = 20ull * 256ull;          // 5,120 B
+    constexpr uint64_t HalfB   = 10ull * 8192ull;         // 81,920 B
+    constexpr uint64_t HalfABytes = SBBytes + HalfB;      // 87,040 B (1-DMA contiguous burst!)
+    constexpr uint64_t BBytes  = 20ull * 8192ull;         // 163,840 B
+    constexpr uint64_t PackedBytes = SBBytes + BBytes;    // 168,960 B
+    if (sb_mx == nullptr || sb_mx == b_mx) {
+        __gm__ uint8_t* base = b_mx + static_cast<uint64_t>(tile_idx) * PackedBytes;
+        asc_copy_gm2l1_align(half_a_dst, base, 1, HalfABytes, 0, 0, false,
+                             asc_load_l2_cache_mode::NOTALLOC_KEEP, HalfABytes, HalfABytes);
+    } else {
+        asc_copy_gm2l1_align(half_a_dst, sb_mx + static_cast<uint64_t>(tile_idx) * SBBytes,
+                             1, SBBytes, 0, 0, false,
+                             asc_load_l2_cache_mode::NOTALLOC_KEEP, SBBytes, SBBytes);
+        asc_copy_gm2l1_align(half_a_dst + SBBytes, b_mx + static_cast<uint64_t>(tile_idx) * BBytes,
+                             1, HalfB, 0, 0, false,
+                             asc_load_l2_cache_mode::NOTALLOC_KEEP, HalfB, HalfB);
+    }
+}
+
+__aicore__ inline void aic_load_mx8_half_b(__cbuf__ uint8_t* wb1_dst,
+                                           __gm__ uint8_t* b_mx, __gm__ uint8_t* sb_mx, unsigned tile_idx) {
+    constexpr uint64_t SBBytes = 20ull * 256ull;
+    constexpr uint64_t HalfB   = 10ull * 8192ull;
+    constexpr uint64_t BBytes  = 20ull * 8192ull;
+    constexpr uint64_t PackedBytes = SBBytes + BBytes;
+    if (sb_mx == nullptr || sb_mx == b_mx) {
+        asc_copy_gm2l1_align(wb1_dst, b_mx + static_cast<uint64_t>(tile_idx) * PackedBytes + SBBytes + HalfB,
+                             1, HalfB, 0, 0, false,
+                             asc_load_l2_cache_mode::NOTALLOC_KEEP, HalfB, HalfB);
+    } else {
+        asc_copy_gm2l1_align(wb1_dst, b_mx + static_cast<uint64_t>(tile_idx) * BBytes + HalfB,
+                             1, HalfB, 0, 0, false,
+                             asc_load_l2_cache_mode::NOTALLOC_KEEP, HalfB, HalfB);
+    }
+}
+
+__aicore__ inline void aic_preload_mx8_full_into_quad(unsigned slot_idx, __gm__ uint8_t* b_mx,
+                                                      __gm__ uint8_t* sb_mx, unsigned tile_idx) {
+    __cbuf__ uint8_t* half_a_base = reinterpret_cast<__cbuf__ uint8_t*>(asc_get_phy_buf_addr(84480));
+    __cbuf__ uint8_t* half_b_base = reinterpret_cast<__cbuf__ uint8_t*>(asc_get_phy_buf_addr(345600));
+    aic_load_mx8_half_a(half_a_base + slot_idx * 87040u, b_mx, sb_mx, tile_idx);
+    aic_load_mx8_half_b(half_b_base + slot_idx * 81920u, b_mx, sb_mx, tile_idx);
+}
+
+__simd_vf__ inline void epi_head_stage1_batch_vf(
+        __ubuf__ float* raw_ub, __ubuf__ float* ssq_out,
+        __ubuf__ bfloat16_t* h_all, __ubuf__ uint8_t* x_all,
+        __ubuf__ float* comb_ub, __ubuf__ float* post_ub, __ubuf__ float* pre_ub,
+        uint16_t B_out, unsigned ffn_slots, unsigned x_is_fp32) {
+    vector_bool all = asc_create_mask_b32(PAT_ALL);
+    vector_bool m8 = asc_create_mask_b32(PAT_VL8);
+    vector_int32_t lane = asc_arange(int32_t(0));
+    vector_bool m16 = asc_lt(lane, asc_duplicate_scalar(int32_t(16), all), all);
+    vector_float zero = asc_duplicate_scalar(0.0f, all);
+
+    vector_float post_vec = asc_loadalign(post_ub);
+    vector_float pre_vec = asc_loadalign(pre_ub);
+
+    for (uint16_t b = 0u; b < B_out; ++b) {
+        __ubuf__ bfloat16_t* h_bf16 = h_all + b * 4u * 128u;
+        vector_float h0_0 = asc_bfloat162float(asc_loadalign_unpack(h_bf16 + 0u * 128u), all, ASC_POSITION_EVEN);
+        vector_float h0_1 = asc_bfloat162float(asc_loadalign_unpack(h_bf16 + 0u * 128u + 64u), all, ASC_POSITION_EVEN);
+        vector_float h1_0 = asc_bfloat162float(asc_loadalign_unpack(h_bf16 + 1u * 128u), all, ASC_POSITION_EVEN);
+        vector_float h1_1 = asc_bfloat162float(asc_loadalign_unpack(h_bf16 + 1u * 128u + 64u), all, ASC_POSITION_EVEN);
+        vector_float h2_0 = asc_bfloat162float(asc_loadalign_unpack(h_bf16 + 2u * 128u), all, ASC_POSITION_EVEN);
+        vector_float h2_1 = asc_bfloat162float(asc_loadalign_unpack(h_bf16 + 2u * 128u + 64u), all, ASC_POSITION_EVEN);
+        vector_float h3_0 = asc_bfloat162float(asc_loadalign_unpack(h_bf16 + 3u * 128u), all, ASC_POSITION_EVEN);
+        vector_float h3_1 = asc_bfloat162float(asc_loadalign_unpack(h_bf16 + 3u * 128u + 64u), all, ASC_POSITION_EVEN);
+
+        vector_float x0, x1;
+        if (ffn_slots == 7u) {
+            __ubuf__ float* xf = reinterpret_cast<__ubuf__ float*>(x_all) + b * 7u * 128u;
+            x0 = epi_bf16_rne(asc_loadalign(xf), all);
+            x1 = epi_bf16_rne(asc_loadalign(xf + 64u), all);
+            for (unsigned s = 1u; s < 7u; ++s) {
+                x0 = asc_add(x0, epi_bf16_rne(asc_loadalign(xf + s * 128u), all), all);
+                x1 = asc_add(x1, epi_bf16_rne(asc_loadalign(xf + s * 128u + 64u), all), all);
+            }
+            x0 = epi_bf16_rne(x0, all);
+            x1 = epi_bf16_rne(x1, all);
+        } else if (x_is_fp32) {
+            __ubuf__ float* xf = reinterpret_cast<__ubuf__ float*>(x_all) + b * 128u;
+            x0 = epi_bf16_rne(asc_loadalign(xf), all);
+            x1 = epi_bf16_rne(asc_loadalign(xf + 64u), all);
+        } else {
+            __ubuf__ bfloat16_t* xb = reinterpret_cast<__ubuf__ bfloat16_t*>(x_all) + b * 128u;
+            x0 = asc_bfloat162float(asc_loadalign_unpack(xb), all, ASC_POSITION_EVEN);
+            x1 = asc_bfloat162float(asc_loadalign_unpack(xb + 64u), all, ASC_POSITION_EVEN);
+        }
+
+        vector_float cv = asc_loadalign(comb_ub + b * 16u);
+        vector_float raw0 = zero, raw1 = zero;
+        #pragma unroll
+        for (unsigned j = 0u; j < 4u; ++j) {
+            const uint32_t pj_idx = static_cast<uint32_t>(b * 4u + j);
+            vector_float pvj = asc_gather(post_vec, asc_duplicate_scalar(pj_idx, all));
+            vector_float prevj = asc_gather(pre_vec, asc_duplicate_scalar(pj_idx, all));
+            vector_float c0 = asc_gather(cv, asc_duplicate_scalar(0u + j, all));
+            vector_float c1 = asc_gather(cv, asc_duplicate_scalar(4u + j, all));
+            vector_float c2 = asc_gather(cv, asc_duplicate_scalar(8u + j, all));
+            vector_float c3 = asc_gather(cv, asc_duplicate_scalar(12u + j, all));
+
+            vector_float o0 = asc_add(asc_add(asc_mul(c0, h0_0, all), asc_mul(c1, h1_0, all), all),
+                                      asc_add(asc_mul(c2, h2_0, all), asc_mul(c3, h3_0, all), all), all);
+            vector_float a0 = epi_bf16_rne(asc_add(o0, asc_mul(pvj, x0, all), all), all);
+
+            vector_float o1 = asc_add(asc_add(asc_mul(c0, h0_1, all), asc_mul(c1, h1_1, all), all),
+                                      asc_add(asc_mul(c2, h2_1, all), asc_mul(c3, h3_1, all), all), all);
+            vector_float a1 = asc_select(epi_bf16_rne(asc_add(o1, asc_mul(pvj, x1, all), all), all), zero, m16);
+
+            raw0 = asc_add(raw0, asc_mul(a0, prevj, all), all);
+            raw1 = asc_add(raw1, asc_mul(a1, prevj, all), all);
+        }
+        raw0 = epi_bf16_rne(raw0, all);
+        raw1 = asc_select(epi_bf16_rne(raw1, all), zero, m16);
+        asc_storealign(raw_ub + b * 128u, raw0, all);
+        asc_storealign(raw_ub + b * 128u + 64u, raw1, all);
+        vector_float sr = asc_add(asc_mul(raw0, raw0, all), asc_mul(raw1, raw1, all), all);
+        asc_storealign(ssq_out + b * 8u, asc_reduce_sum(sr, all), m8);
+    }
+}
+
+// Unified Zero-Rendezvous Stage 1:
+// - 32 AICs stream Tile 0 + Tile 1 + Tile 2 Half-A (13.52 MB) back-to-back with ZERO PIPE_ALL stalls!
+// - 64 AIVs execute 2D-coalesced Phase 1A -> V->V (sunk to PIPE_MTE2) -> Phase 1B -> V->V (sunk to PIPE_MTE2)!
+template <unsigned TileStride = 1u>
+__aicore__ inline void epilogue_head_input_and_preload(
+        __gm__ uint8_t* h_u8, __gm__ uint8_t* x_u8,
+        __gm__ float* post_gm, __gm__ float* comb_gm,
+        __gm__ float* pre_gm, __gm__ float* norm_gm,
+        __gm__ float* x_head_gm, __gm__ float* opt_out_head_gm,
+        __gm__ float* tmp_ssq,
+        __gm__ uint8_t* b_mx, __gm__ uint8_t* sb_mx,
+        unsigned B_in, unsigned B_out,
+        unsigned ffn_slots, unsigned x_is_fp32, float eps,
+        unsigned t_beg, unsigned my_tiles) {
+    (void)B_in;
+    if ASC_IS_AIC {
+        if (my_tiles > 0u) {
+            aic_preload_mx8_full_into_quad(0u, b_mx, sb_mx, t_beg);
+        }
+        if (my_tiles > 1u) {
+            aic_preload_mx8_full_into_quad(1u, b_mx, sb_mx, t_beg + TileStride);
+        }
+        if (my_tiles > 2u) {
+            __cbuf__ uint8_t* half_a_base = reinterpret_cast<__cbuf__ uint8_t*>(asc_get_phy_buf_addr(84480));
+            aic_load_mx8_half_a(half_a_base + 2u * 87040u, b_mx, sb_mx, t_beg + 2u * TileStride);
+        }
+    }
+    if ASC_IS_AIV {
+        const unsigned blk = dsv41::cur_block_idx();
+        const unsigned sub = dsv41::cur_sub_block_id();
+        const unsigned pid = blk * 2u + sub;
+        const unsigned qid = (sub == 0u) ? blk : (((blk & 3u) == 0u) ? (32u + (blk >> 2)) : 64u);
+        const unsigned col = pid * 80u;
+        __gm__ bfloat16_t* h_gm = reinterpret_cast<__gm__ bfloat16_t*>(h_u8);
+        __ubuf__ uint8_t* ub = reinterpret_cast<__ubuf__ uint8_t*>(asc_get_phy_buf_addr(0));
+        __ubuf__ float* raw_ub = reinterpret_cast<__ubuf__ float*>(ub);                      // [0..4608)
+        __ubuf__ float* ssq_out = reinterpret_cast<__ubuf__ float*>(ub + 4608);              // [4608..5120)
+        __ubuf__ bfloat16_t* h_all = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 5120);      // [5120..14336)
+        __ubuf__ uint8_t* x_all = ub + 14336;                                                // [14336..46592)
+        __ubuf__ float* pre_ub = reinterpret_cast<__ubuf__ float*>(ub + 46592);              // 256 B
+        __ubuf__ float* post_ub = reinterpret_cast<__ubuf__ float*>(ub + 46848);             // 256 B
+        __ubuf__ float* comb_ub = reinterpret_cast<__ubuf__ float*>(ub + 47104);             // 768 B
+        __ubuf__ float* norm_ub = reinterpret_cast<__ubuf__ float*>(ub + 48128);             // 512 B (preloaded in 1A!)
+
+        const unsigned p_words = (B_out * 4u + 7u) & ~7u;
+        const unsigned c_words = (B_out * 16u + 7u) & ~7u;
+        asc_copy_gm2ub_align(pre_ub, pre_gm, p_words * sizeof(float));
+        asc_copy_gm2ub_align(post_ub, post_gm, p_words * sizeof(float));
+        asc_copy_gm2ub_align(comb_ub, comb_gm, c_words * sizeof(float));
+        asc_copy_gm2ub_align(norm_ub, norm_gm + col, 80u * sizeof(float));
+        asc_copy_gm2ub_align(h_all, h_gm + col, B_out * 4u, 80u * sizeof(bfloat16_t), 0, 0, false,
+                             asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
+                             5120u * sizeof(bfloat16_t), 128u * sizeof(bfloat16_t));
+        if (ffn_slots == 7u) {
+            asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ float*>(x_all),
+                                 reinterpret_cast<__gm__ float*>(x_u8) + col,
+                                 B_out * 7u, 80u * sizeof(float), 0, 0, false,
+                                 asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
+                                 5120u * sizeof(float), 128u * sizeof(float));
+        } else if (x_is_fp32) {
+            asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ float*>(x_all),
+                                 reinterpret_cast<__gm__ float*>(x_u8) + col,
+                                 B_out, 80u * sizeof(float), 0, 0, false,
+                                 asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
+                                 5120u * sizeof(float), 128u * sizeof(float));
+        } else {
+            asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ bfloat16_t*>(x_all),
+                                 reinterpret_cast<__gm__ bfloat16_t*>(x_u8) + col,
+                                 B_out, 80u * sizeof(bfloat16_t), 0, 0, false,
+                                 asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
+                                 5120u * sizeof(bfloat16_t), 128u * sizeof(bfloat16_t));
+        }
+
+        EPI_FENCE(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        epi_head_stage1_batch_vf(raw_ub, ssq_out, h_all, x_all, comb_ub, post_ub, pre_ub,
+                                 static_cast<uint16_t>(B_out), ffn_slots, x_is_fp32);
+        EPI_FENCE(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        asc_copy_ub2gm_align(tmp_ssq + pid * 8u, ssq_out, B_out, 8u * sizeof(float),
+                             asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                             64u * 8u * sizeof(float), 8u * sizeof(float));
+
+        // Pure V->V barrier sunk directly to PIPE_MTE2 (ZERO wait on AIC preload!)
+        asc_sync_inter_arrive(PIPE_MTE3, kSyncTailAivInter);
+        asc_sync_inter_wait(PIPE_MTE2, kSyncTailAivInter);
+
+        __ubuf__ float* out_ub = reinterpret_cast<__ubuf__ float*>(ub + 5120);               // [5120..9728)
+        __ubuf__ float* ssq_all = reinterpret_cast<__ubuf__ float*>(ub + 10240);             // [10240..28672)
+        asc_copy_gm2ub_align(ssq_all, tmp_ssq, B_out * 512u * sizeof(float));
+        EPI_FENCE(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        dsv41::vf_head_stage2(out_ub, raw_ub, ssq_all, norm_ub, B_out, eps);
+        EPI_FENCE(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        asc_copy_ub2gm_align(x_head_gm + col, out_ub, B_out, 80u * sizeof(float),
+                             asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                             5120u * sizeof(float), 128u * sizeof(float));
+        if (opt_out_head_gm != nullptr) {
+            asc_copy_ub2gm_align(opt_out_head_gm + col, out_ub, B_out, 80u * sizeof(float),
+                                 asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                                 5120u * sizeof(float), 128u * sizeof(float));
+        }
+
+        // Pure V->V barrier sunk to PIPE_MTE2 on the 40 active Stage-2A quantizer AIVs!
+        asc_sync_inter_arrive(PIPE_MTE3, 15);
+        if (qid < 40u) {
+            asc_sync_inter_wait(PIPE_MTE2, 15);
+        } else {
+            asc_sync_inter_wait(PIPE_S, 15);
+        }
+    }
+}
+
+} // namespace ag_epilogue
+// Stage 2 Vocabulary Top-1:
+// - Stage 2B: 64-AIV `sub=0/1` Token-Half Split + 100% Pure-SIMD Online Top-2 (ZERO PIPE_V->PIPE_S stalls!)
+// - Stage 2C: Decoupled `cb_all` / Async `x_ub` MTE2 Overlap + Pure-SIMD `vcmax` Top-4 Extraction + 0-ULP Exact BF16 Dot
+// - Stage 2D: Compact 32B-slot `part_pair` + Pure-SIMD NaN-Exact 4-Way Argmax -> `local_pairs_ws`
+// & Direct-L0C Draft Head Logits (`[B, N]` FP32) for Ascend 950DT (dav-3510).
+
+// Shared MXFP8 SIMD Quantizer & Dual-Preloaded 32-AIC Streaming Cube Engine (D == 5120, TN == 32)
+
+namespace ag_epilogue {
+
+// Pure-PIPE_V Batched MXFP8 Encoder + NZ [4, 16, 32] 2048B Code & 64B Scale Packer (1 contiguous 2KB ub2gm, ZERO PIPE_S!)
+__simd_vf__ inline void vf_mx8_encode_128_batch(__ubuf__ uint8_t* code_2048,
+                                                __ubuf__ uint8_t* sa_64,
+                                                __ubuf__ float* x,
+                                                uint16_t B) {
+    vector_bool all = asc_create_mask_b32(PAT_ALL);
+    vector_bool m_b8_32 = asc_create_mask_b8(PAT_VL32);
+    vector_bool m_u16_32 = asc_create_mask_b16(PAT_VL32);
+    vector_int32_t index = asc_arange(int32_t(0));
+    vector_uint32_t lane = reinterpret_cast<vector_uint32_t&>(index);
+    vector_uint32_t lane_hi = asc_xor(lane, asc_duplicate_scalar(32u, all), all);
+    vector_uint32_t repeat2 = asc_shiftright_scalar(lane, 1, all);
+    vector_uint32_t repeat32 = asc_shiftright_scalar(lane, 5, all);
+    vector_uint32_t zero_idx = asc_duplicate_scalar(0u, all);
+    vector_uint32_t one_idx = asc_duplicate_scalar(1u, all);
+    vector_uint32_t zero_u32 = asc_duplicate_scalar(0u, all);
+    vector_uint32_t one = asc_duplicate_scalar(1u);
+    vector_uint32_t sign_bit = asc_duplicate_scalar(128u);
+    vector_float zero = asc_duplicate_scalar(0.0f);
+
+    __ubuf__ uint32_t* c_u32 = reinterpret_cast<__ubuf__ uint32_t*>(code_2048);
+    #pragma unroll
+    for (uint16_t z = 0u; z < 8u; ++z) {
+        asc_storealign(c_u32 + z * 64u, zero_u32, all);
+    }
+
+    vector_uint32_t sa_pairs = asc_duplicate_scalar(0x00007f7fu, all);
+    for (uint16_t b = 0u; b < B; ++b) {
+        for (uint16_t i = 0u; i < 2u; ++i) {
+            vector_float y = asc_loadalign(x + b * 128u + 64u * i);
+            vector_float mag = asc_abs(y, all);
+            vector_float blocks = asc_reduce_max_datablock(mag, all);
+            vector_float peaks = asc_reduce_max_datablock(asc_gather(blocks, repeat2), all);
+            peaks = asc_max_scalar(peaks, 1.e-4f, all);
+            vector_uint32_t adj = asc_add_scalar(reinterpret_cast<vector_uint32_t&>(peaks), 0x1fffffu, all);
+            vector_uint32_t exps = asc_add_scalar(asc_shiftright_scalar(adj, 23, all), -8u, all);
+
+            vector_uint32_t e0 = asc_gather(exps, zero_idx);
+            vector_uint32_t e1 = asc_gather(exps, one_idx);
+            vector_uint32_t pair_u32 = asc_or(e0, asc_shiftleft_scalar(e1, 8, all), all);
+            sa_pairs = asc_select(pair_u32, sa_pairs,
+                                  asc_eq(index, asc_duplicate_scalar(static_cast<int32_t>(i * 16u + b), all), all));
+
+            vector_uint32_t e = asc_gather(exps, repeat32);
+            vector_uint32_t base = asc_add_scalar(e, -6u, all);
+            vector_uint32_t bias = asc_shiftleft_scalar(base, 23, all);
+            vector_float normal = reinterpret_cast<vector_float&>(bias);
+            vector_bool low = asc_lt(mag, normal, all);
+            vector_float z = asc_add(mag, asc_select(normal, zero, low), all);
+            vector_uint32_t bits = reinterpret_cast<vector_uint32_t&>(z);
+            vector_uint32_t odd = asc_and(asc_shiftright_scalar(bits, 20, all), one, all);
+            vector_uint32_t rounded = asc_add(asc_add_scalar(bits, 0x7ffffu, all), odd, all);
+            vector_uint32_t off_e = asc_select(base, asc_add_scalar(base, -1u, all), low);
+            vector_uint32_t raw = asc_sub(asc_shiftright_scalar(rounded, 20, all),
+                                          asc_shiftleft_scalar(off_e, 3, all), all);
+            vector_uint32_t input = reinterpret_cast<vector_uint32_t&>(y);
+            vector_uint32_t sign = asc_and(asc_shiftright_scalar(input, 24, all), sign_bit, all);
+            vector_uint32_t result = asc_or(raw, sign, all);
+
+            vector_uint32_t res_hi = asc_gather(result, lane_hi);
+            asc_storealign(code_2048 + (2u * i) * 512u + b * 32u,
+                           asc_pack_to_low(asc_pack_to_low(result)), m_b8_32);
+            asc_storealign(code_2048 + (2u * i + 1u) * 512u + b * 32u,
+                           asc_pack_to_low(asc_pack_to_low(res_hi)), m_b8_32);
+        }
+    }
+    asc_storealign(reinterpret_cast<__ubuf__ uint16_t*>(sa_64), asc_pack_to_low(sa_pairs), m_u16_32);
+}
+
+__aicore__ inline void aiv_quant_x_mx8_5120(__gm__ float* x, __gm__ uint8_t* a_mx,
+                                            __gm__ uint8_t* sa_mx, unsigned blk, unsigned sub, unsigned B) {
+    const unsigned qid = (sub == 0u) ? blk : (((blk & 3u) == 0u) ? (32u + (blk >> 2)) : 64u);
+    if (qid >= 40u) return;
+    __ubuf__ float* x_ub = reinterpret_cast<__ubuf__ float*>(asc_get_phy_buf_addr(0));
+    __ubuf__ uint8_t* code_2048 = reinterpret_cast<__ubuf__ uint8_t*>(x_ub + 10 * 128);
+    __ubuf__ uint8_t* sa_64 = code_2048 + 2048;
+
+    const unsigned col = qid * 128u;
+    asc_copy_gm2ub_align(x_ub, x + col, B, 128u * sizeof(float), 0, 0, false,
+                         asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
+                         5120u * sizeof(float), 128u * sizeof(float));
+    EPI_FENCE(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    vf_mx8_encode_128_batch(code_2048, sa_64, x_ub, static_cast<uint16_t>(B));
+    EPI_FENCE(PIPE_V, PIPE_MTE3, EVENT_ID0);
+
+    asc_copy_ub2gm_align(sa_mx + qid * 64u, sa_64, 64);
+    asc_copy_ub2gm_align(a_mx + qid * 2048u, code_2048, 2048);
+    asc_sync_intra_arrive(PIPE_MTE3, kSyncTailSt0Intra);
+}
+
+// Tile 0, Tile 1, AND Tile 2 Half-A are ALREADY streaming/preloaded on PIPE_MTE2 before entering!
+template <bool DirectOut, unsigned TileStride = 1u>
+__aicore__ inline void aic_mx8_stream_d5120_dual_preloaded(
+        __gm__ uint8_t* a_mx, __gm__ uint8_t* sa_mx,
+        __gm__ uint8_t* b_mx, __gm__ uint8_t* sb_mx,
+        __gm__ float* dst_gm,
+        unsigned blk, unsigned B, unsigned N,
+        unsigned t_beg, unsigned my_tiles,
+        __gm__ bfloat16_t* opt_markov_head_bf16 = nullptr) {
+    // Non-blocking PIPE_FIX collection of 40 Stage-2A quantizer AIVs -> gated on PIPE_MTE2 right after 13.5 MB preload!
+    asc_sync_intra_wait(PIPE_FIX, kSyncTailSt0Intra);
+    if ((blk & 3u) == 0u) {
+        asc_sync_intra_wait(PIPE_FIX, static_cast<uint16_t>(kSyncTailSt0Intra + 16u));
+    }
+    asc_sync_inter_arrive(PIPE_FIX, kSyncTailSt0InterAic);
+    asc_sync_inter_wait(PIPE_MTE2, kSyncTailSt0InterAic);
+
+    if (my_tiles == 0u) return;
+    constexpr unsigned TM = 16, TK = 256, TN = 32, Steps = 20, HalfSteps = 10, EarlySteps = 4;
+    constexpr unsigned AX = TM * TK;
+    constexpr unsigned SA_SZ = AX / 32;
+    constexpr unsigned BW = TN * TK;
+    constexpr unsigned SB_SZ = BW / 32;
+    constexpr unsigned WS_BYTES = Steps * SB_SZ;
+    constexpr unsigned HALF_WB  = HalfSteps * BW;
+    constexpr unsigned HALF_A_STRIDE = WS_BYTES + HALF_WB;
+
+    __cbuf__ uint8_t* x_all       = reinterpret_cast<__cbuf__ uint8_t*>(asc_get_phy_buf_addr(0));
+    __cbuf__ uint8_t* xs_all      = reinterpret_cast<__cbuf__ uint8_t*>(asc_get_phy_buf_addr(81920));
+    __cbuf__ uint8_t* half_a_base = reinterpret_cast<__cbuf__ uint8_t*>(asc_get_phy_buf_addr(84480));
+    __cbuf__ uint8_t* half_b_base = reinterpret_cast<__cbuf__ uint8_t*>(asc_get_phy_buf_addr(345600));
+
+    __ca__ MXCode* lhs0 = reinterpret_cast<__ca__ MXCode*>(asc_get_phy_buf_addr(0));
+    __ca__ MXCode* lhs1 = reinterpret_cast<__ca__ MXCode*>(asc_get_phy_buf_addr(AX));
+    __cb__ MXCode* rhs0 = reinterpret_cast<__cb__ MXCode*>(asc_get_phy_buf_addr(0));
+    __cb__ MXCode* rhs1 = reinterpret_cast<__cb__ MXCode*>(asc_get_phy_buf_addr(BW));
+
+    asc_copy_gm2l1_align(x_all, a_mx, 1, EarlySteps * AX, 0, 0, false,
+                         asc_load_l2_cache_mode::NORMAL_LAST_VICTIM, EarlySteps * AX, EarlySteps * AX);
+    asc_copy_gm2l1_align(xs_all, sa_mx, 1, EarlySteps * SA_SZ, 0, 0, false,
+                         asc_load_l2_cache_mode::NORMAL_LAST_VICTIM, EarlySteps * SA_SZ, EarlySteps * SA_SZ);
+    asc_sync_notify(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+
+    asc_copy_gm2l1_align(x_all + EarlySteps * AX, a_mx + EarlySteps * AX, 1, (Steps - EarlySteps) * AX, 0, 0, false,
+                         asc_load_l2_cache_mode::NORMAL_LAST_VICTIM, (Steps - EarlySteps) * AX, (Steps - EarlySteps) * AX);
+    asc_copy_gm2l1_align(xs_all + EarlySteps * SA_SZ, sa_mx + EarlySteps * SA_SZ, 1, (Steps - EarlySteps) * SA_SZ, 0, 0, false,
+                         asc_load_l2_cache_mode::NORMAL_LAST_VICTIM, (Steps - EarlySteps) * SA_SZ, (Steps - EarlySteps) * SA_SZ);
+    asc_sync_notify(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
+
+    const unsigned total_steps = my_tiles * Steps;
+    const unsigned last_tile = my_tiles - 1u;
+    for (unsigned local_idx = 0; local_idx < my_tiles; ++local_idx) {
+        const unsigned t = t_beg + local_idx * TileStride;
+        const unsigned parity = local_idx & 1u;
+        const event_t ev_a = parity ? EVENT_ID2 : EVENT_ID0;
+        const event_t ev_b = parity ? EVENT_ID3 : EVENT_ID1;
+        __cbuf__ uint8_t* cur_ha  = half_a_base + (local_idx % 3u) * HALF_A_STRIDE;
+        __cbuf__ uint8_t* cur_ws  = cur_ha;
+        __cbuf__ uint8_t* cur_wb0 = cur_ha + WS_BYTES;
+        __cbuf__ uint8_t* cur_wb1 = half_b_base + parity * HALF_WB;
+        __cc__ float* acc = reinterpret_cast<__cc__ float*>(asc_get_phy_buf_addr((local_idx & 7u) * 2048u));
+
+        if (local_idx == 0u) {
+            asc_sync_wait(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+        } else if (local_idx >= 3u) {
+            asc_sync_wait(PIPE_MTE2, PIPE_MTE1, ev_a);
+        }
+
+        if constexpr (DirectOut) {
+            if (opt_markov_head_bf16 != nullptr && my_tiles >= 3u) {
+                constexpr uint64_t w_cfg = (64ULL << 32) | 0x10001ULL;
+                if (local_idx + 1u == last_tile) {
+                    __cbuf__ bfloat16_t* s0 = reinterpret_cast<__cbuf__ bfloat16_t*>(
+                        half_a_base + ((last_tile + 1u) % 3u) * HALF_A_STRIDE);
+                    asc_set_gm2l1_nz_para(w_cfg);
+                    for (unsigned mt = 0u; mt < 2u; ++mt) {
+                        asc_copy_gm2l1_nd2nz(s0 + mt * (64u * 256u),
+                                             opt_markov_head_bf16 + (blk * 512u + (0u + mt) * 64u) * 256u,
+                                             256u * sizeof(bfloat16_t),
+                                             asc_load_l2_cache_mode::NOTALLOC_KEEP, 64u, 256u, 0, false);
+                    }
+                } else if (local_idx == last_tile) {
+                    __cbuf__ bfloat16_t* s1 = reinterpret_cast<__cbuf__ bfloat16_t*>(
+                        half_a_base + ((last_tile + 2u) % 3u) * HALF_A_STRIDE);
+                    __cbuf__ bfloat16_t* s2 = reinterpret_cast<__cbuf__ bfloat16_t*>(
+                        half_b_base + (1u - parity) * HALF_WB);
+                    EPI_FENCE(PIPE_MTE1, PIPE_MTE2, ev_a);
+                    asc_set_gm2l1_nz_para(w_cfg);
+                    for (unsigned mt = 0u; mt < 2u; ++mt) {
+                        asc_copy_gm2l1_nd2nz(s1 + mt * (64u * 256u),
+                                             opt_markov_head_bf16 + (blk * 512u + (2u + mt) * 64u) * 256u,
+                                             256u * sizeof(bfloat16_t),
+                                             asc_load_l2_cache_mode::NOTALLOC_KEEP, 64u, 256u, 0, false);
+                    }
+                    for (unsigned mt = 0u; mt < 2u; ++mt) {
+                        asc_copy_gm2l1_nd2nz(s2 + mt * (64u * 256u),
+                                             opt_markov_head_bf16 + (blk * 512u + (4u + mt) * 64u) * 256u,
+                                             256u * sizeof(bfloat16_t),
+                                             asc_load_l2_cache_mode::NOTALLOC_KEEP, 64u, 256u, 0, false);
+                    }
+                }
+            }
+        }
+
+        for (unsigned i = 0; i < Steps; ++i) {
+            if (local_idx == 0u && i == EarlySteps) {
+                asc_sync_wait(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
+            } else if (local_idx >= 2u && i == HalfSteps) {
+                asc_sync_wait(PIPE_MTE2, PIPE_MTE1, ev_b);
+            }
+            const unsigned step = local_idx * Steps + i;
+            const unsigned slot = step & 1u;
+            const event_t ev_m = slot ? EVENT_ID1 : EVENT_ID0;
+            __ca__ MXCode* l = slot ? lhs1 : lhs0;
+            __cb__ MXCode* r = slot ? rhs1 : rhs0;
+            __cbuf__ uint8_t* wb_src = (i < HalfSteps) ? (cur_wb0 + i * BW) : (cur_wb1 + (i - HalfSteps) * BW);
+
+            if (step >= 2u) asc_sync_wait(PIPE_M, PIPE_MTE1, ev_m);
+            asc_copy_l12l0a(l, reinterpret_cast<__cbuf__ MXCode*>(x_all + i * AX), 0, 0, 1, TK / 32, 1, 1);
+            asc_copy_l12l0a_mx(reinterpret_cast<uint64_t>(l) / 16, reinterpret_cast<__cbuf__ MXScale*>(xs_all + i * SA_SZ),
+                               0, 0, 1, TK / 64, TK / 64, TK / 64);
+            asc_copy_l12l0b_mx(reinterpret_cast<uint64_t>(r) / 16, reinterpret_cast<__cbuf__ MXScale*>(cur_ws + i * SB_SZ),
+                               0, 0, TN / 16, TK / 64, TK / 64, TK / 64);
+            asc_copy_l12l0b(r, reinterpret_cast<__cbuf__ MXCode*>(wb_src), 0, 0, TN / 16, TK / 32, TN / 16, TN / 16);
+
+            // Launch next half_a 9 Cube steps earlier (at i == 0 instead of i == HalfSteps - 1)!
+            if (local_idx + 2u < my_tiles) {
+                if (i == 0u && local_idx >= 1u) {
+                    __cbuf__ uint8_t* nxt_ha = half_a_base + ((local_idx + 2u) % 3u) * HALF_A_STRIDE;
+                    EPI_FENCE(PIPE_MTE1, PIPE_MTE2, ev_a);
+                    aic_load_mx8_half_a(nxt_ha, b_mx, sb_mx, t + 2u * TileStride);
+                    asc_sync_notify(PIPE_MTE2, PIPE_MTE1, ev_a);
+                } else if (i == Steps - 1u) {
+                    EPI_FENCE(PIPE_MTE1, PIPE_MTE2, ev_b);
+                    aic_load_mx8_half_b(cur_wb1, b_mx, sb_mx, t + 2u * TileStride);
+                    asc_sync_notify(PIPE_MTE2, PIPE_MTE1, ev_b);
+                }
+            }
+            asc_sync_notify(PIPE_MTE1, PIPE_M, ev_m);
+
+            asc_sync_wait(PIPE_MTE1, PIPE_M, ev_m);
+            if (i != 0u) asc_sync_pipe(PIPE_M);
+            asc_mmad_mx(acc, l, r, TM, TK, TN, asc_unit_flag_mode::DISABLE, true, false, i == 0u);
+            if (step + 2u < total_steps) asc_sync_notify(PIPE_M, PIPE_MTE1, ev_m);
+        }
+
+        if constexpr (DirectOut) {
+            if (opt_markov_head_bf16 != nullptr && my_tiles >= 3u && local_idx == last_tile) {
+                __cbuf__ bfloat16_t* s3 = reinterpret_cast<__cbuf__ bfloat16_t*>(cur_ha);
+                EPI_FENCE(PIPE_MTE1, PIPE_MTE2, ev_a);
+                constexpr uint64_t w_cfg = (64ULL << 32) | 0x10001ULL;
+                asc_set_gm2l1_nz_para(w_cfg);
+                for (unsigned mt = 0u; mt < 2u; ++mt) {
+                    asc_copy_gm2l1_nd2nz(s3 + mt * (64u * 256u),
+                                         opt_markov_head_bf16 + (blk * 512u + (6u + mt) * 64u) * 256u,
+                                         256u * sizeof(bfloat16_t),
+                                         asc_load_l2_cache_mode::NOTALLOC_KEEP, 64u, 256u, 0, false);
+                }
+            }
+        }
+
+        EPI_FENCE(PIPE_M, PIPE_FIX, EVENT_ID0);
+        asc_set_l0c_copy_nz_para(1, 0, 0);
+        if constexpr (DirectOut) {
+            asc_copy_l0c2gm(dst_gm + static_cast<uint64_t>(t) * 32u, acc, 32, B, N, TM,
+                            asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, asc_unit_flag_mode::DISABLE,
+                            asc_quant_mode::NoQuant, asc_relu_pre_mode::NONE, false, true, false, false);
+        } else {
+        }
+    }
+}
+
+} // namespace ag_epilogue
+
+namespace ag_epilogue {
+
+using dsv41::dcci_no_dsb;
+
+} // namespace ag_epilogue
+
+namespace ag_epilogue {
+
+__simd_vf__ inline void epi_markov_pack_embed_bf16_256(__ubuf__ uint16_t* dst_u16, __ubuf__ float* src_f32) {
+    vector_bool all = asc_create_mask_b32(PAT_ALL);
+    vector_bool out_m = asc_create_mask_b16(PAT_VL64);
+    for (uint16_t v = 0u; v < 4u; ++v) {
+        vector_float y = epi_bf16_rne(asc_loadalign(src_f32 + v * 64u), all);
+        vector_uint32_t word = reinterpret_cast<vector_uint32_t&>(y);
+        asc_storealign(dst_u16 + v * 64u, asc_pack_to_low(asc_shiftright_scalar(word, 16, all)), out_m);
+    }
+}
+
+// 100% Pure-SIMD Stage B (`valid_n == 256` or `32`): add `row` + NaN-exact argmax -> writes `[val, key]`
+// directly to `out_ub` on PIPE_V (ZERO PIPE_V->PIPE_S stall, ZERO scalar fallback even when NaNs exist!).
+__simd_vf__ inline void epi_markov_add_max256_vf(
+        __ubuf__ float* out_ub, __ubuf__ float* sc, __ubuf__ float* row,
+        float nan_base_f, float norm_base_f, unsigned full256) {
+    vector_bool all = asc_create_mask_b32(PAT_ALL);
+    vector_bool m8 = asc_create_mask_b32(PAT_VL8);
+    vector_int32_t lane = asc_arange(int32_t(0));
+    vector_float lane_f = asc_arange(0.0f);
+    vector_float zero = asc_duplicate_scalar(0.0f, all);
+    vector_float neg_inf = asc_duplicate_scalar(-3.402823466e38f, all);
+    vector_float big_key = asc_duplicate_scalar(32768.0f, all);
+
+    if (full256) {
+        vector_float v0 = asc_add(asc_loadalign(sc + 0u), asc_loadalign(row + 0u), all);
+        vector_float v1 = asc_add(asc_loadalign(sc + 64u), asc_loadalign(row + 64u), all);
+        vector_float v2 = asc_add(asc_loadalign(sc + 128u), asc_loadalign(row + 128u), all);
+        vector_float v3 = asc_add(asc_loadalign(sc + 192u), asc_loadalign(row + 192u), all);
+
+        vector_float l1 = asc_add_scalar(lane_f, 64.0f, all);
+        vector_float l2 = asc_add_scalar(lane_f, 128.0f, all);
+        vector_float l3 = asc_add_scalar(lane_f, 192.0f, all);
+
+        vector_float n0 = asc_select(big_key, lane_f, asc_eq(v0, v0, all));
+        vector_float n1 = asc_select(big_key, l1, asc_eq(v1, v1, all));
+        vector_float n2 = asc_select(big_key, l2, asc_eq(v2, v2, all));
+        vector_float n3 = asc_select(big_key, l3, asc_eq(v3, v3, all));
+        vector_float fnan = asc_duplicate(asc_reduce_min(asc_min(asc_min(n0, n1, all), asc_min(n2, n3, all), all), all), all);
+
+        vector_float m0 = asc_select(v0, neg_inf, asc_eq(v0, v0, all));
+        vector_float m1 = asc_select(v1, neg_inf, asc_eq(v1, v1, all));
+        vector_float m2 = asc_select(v2, neg_inf, asc_eq(v2, v2, all));
+        vector_float m3 = asc_select(v3, neg_inf, asc_eq(v3, v3, all));
+        vector_float vmax = asc_max(asc_max(m0, m1, all), asc_max(m2, m3, all), all);
+        vector_float gmax = asc_duplicate(asc_reduce_max(vmax, all), all);
+
+        vector_float i0 = asc_select(lane_f, big_key, asc_eq(v0, gmax, all));
+        vector_float i1 = asc_select(l1, big_key, asc_eq(v1, gmax, all));
+        vector_float i2 = asc_select(l2, big_key, asc_eq(v2, gmax, all));
+        vector_float i3 = asc_select(l3, big_key, asc_eq(v3, gmax, all));
+        vector_float bidx = asc_duplicate(asc_reduce_min(asc_min(asc_min(i0, i1, all), asc_min(i2, i3, all), all), all), all);
+
+        vector_bool has_nan = asc_lt(fnan, big_key, all);
+        vector_float out_val = asc_select(neg_inf, gmax, has_nan);
+        vector_float out_key = asc_select(asc_add_scalar(fnan, nan_base_f, all),
+                                          asc_add_scalar(bidx, norm_base_f, all), has_nan);
+        vector_float res = asc_select(out_val, zero, asc_eq(lane, asc_duplicate_scalar(int32_t(0), all), all));
+        res = asc_select(out_key, res, asc_eq(lane, asc_duplicate_scalar(int32_t(1), all), all));
+        asc_storealign(out_ub, res, m8);
+    } else {
+        vector_bool m32 = asc_create_mask_b32(PAT_VL32);
+        vector_bool in32 = asc_lt(lane, asc_duplicate_scalar(int32_t(32), all), all);
+        vector_float v0 = asc_add(asc_loadalign(sc), asc_loadalign(row), m32);
+        vector_float v_pad = asc_select(v0, neg_inf, in32);
+
+        vector_float n0 = asc_select(big_key, lane_f, asc_eq(v_pad, v_pad, all));
+        vector_float fnan = asc_duplicate(asc_reduce_min(n0, all), all);
+
+        vector_float m0 = asc_select(v_pad, neg_inf, asc_eq(v_pad, v_pad, all));
+        vector_float gmax = asc_duplicate(asc_reduce_max(m0, all), all);
+        vector_float i0 = asc_select(lane_f, big_key, asc_eq(m0, gmax, all));
+        vector_float bidx = asc_duplicate(asc_reduce_min(i0, all), all);
+
+        vector_bool has_nan = asc_lt(fnan, big_key, all);
+        vector_float out_val = asc_select(neg_inf, gmax, has_nan);
+        vector_float out_key = asc_select(asc_add_scalar(fnan, nan_base_f, all),
+                                          asc_add_scalar(bidx, norm_base_f, all), has_nan);
+        vector_float res = asc_select(out_val, zero, asc_eq(lane, asc_duplicate_scalar(int32_t(0), all), all));
+        res = asc_select(out_key, res, asc_eq(lane, asc_duplicate_scalar(int32_t(1), all), all));
+        asc_storealign(out_ub, res, m8);
+    }
+}
+
+// 100% Pure-SIMD Stage C (`ag_spec` `ag_markov_reduce64_vf` + exact earliest-NaN SIMD!):
+__simd_vf__ inline void epi_markov_reduce64_vf(__ubuf__ float* res_ub, __ubuf__ float* all_buf) {
+    vector_bool all = asc_create_mask_b32(PAT_ALL);
+    vector_bool m8 = asc_create_mask_b32(PAT_VL8);
+    vector_int32_t lane = asc_arange(int32_t(0));
+    vector_uint32_t lane_u = reinterpret_cast<vector_uint32_t&>(lane);
+    vector_bool is_val = asc_eq(asc_and(lane, asc_duplicate_scalar(int32_t(7), all), all),
+                                asc_duplicate_scalar(int32_t(0), all), all);
+    vector_uint32_t key_idx = asc_and(asc_add_scalar(lane_u, 1u, all), asc_duplicate_scalar(63u, all), all);
+    vector_float zero = asc_duplicate_scalar(0.0f, all);
+    vector_float neg_inf = asc_duplicate_scalar(-3.402823466e38f, all);
+    vector_float big_key = asc_duplicate_scalar(32768.0f, all);
+    vector_float lim_nan = asc_duplicate_scalar(16384.0f, all);
+
+    vector_float vk_reg[8];
+    vector_float kk_reg[8];
+    vector_float vmax = neg_inf;
+    vector_float nan_kmin = big_key;
+    #pragma unroll
+    for (uint16_t k = 0u; k < 8u; ++k) {
+        vector_float b = asc_loadalign(all_buf + k * 64u);
+        vector_float kk = asc_select(asc_gather(b, key_idx), big_key, is_val);
+        vector_bool active_norm = asc_lt(kk, big_key, all);
+        vector_bool is_nan_k = asc_lt(kk, lim_nan, all);
+        nan_kmin = asc_min(nan_kmin, asc_select(kk, big_key, is_nan_k), all);
+        vector_float vk = asc_select(b, neg_inf, is_val);
+        vk = asc_select(neg_inf, vk, is_nan_k);
+        vk = asc_select(vk, neg_inf, active_norm);
+        vk_reg[k] = vk;
+        kk_reg[k] = kk;
+        vmax = asc_max(vmax, vk, all);
+    }
+    vector_float gmax = asc_duplicate(asc_reduce_max(vmax, all), all);
+    vector_float fnan = asc_duplicate(asc_reduce_min(nan_kmin, all), all);
+
+    vector_float kmin = big_key;
+    #pragma unroll
+    for (uint16_t k = 0u; k < 8u; ++k) {
+        kmin = asc_min(kmin, asc_select(kk_reg[k], big_key, asc_eq(vk_reg[k], gmax, all)), all);
+    }
+    vector_float norm_gkey = asc_duplicate(asc_reduce_min(kmin, all), all);
+    vector_float gkey = asc_select(fnan, norm_gkey, asc_lt(fnan, lim_nan, all));
+
+    vector_float out = asc_select(gmax, zero, asc_eq(lane, asc_duplicate_scalar(int32_t(0), all), all));
+    out = asc_select(gkey, out, asc_eq(lane, asc_duplicate_scalar(int32_t(1), all), all));
+    asc_storealign(res_ub, out, m8);
+}
+
+__aicore__ inline void epi_markov_stage_x_bf16(
+        int64_t token, __gm__ uint8_t* embed_u8, __gm__ bfloat16_t* x_bf16_gm,
+        unsigned embed_is_fp32, __ubuf__ uint8_t* scratch_ub) {
+    const int32_t word = static_cast<int32_t>(token);
+    const unsigned idx = (word >= 0 && word < 129280) ? static_cast<unsigned>(word) : 0u;
+    __ubuf__ float* xf_ub = reinterpret_cast<__ubuf__ float*>(scratch_ub);
+    __ubuf__ uint16_t* xb_ub = reinterpret_cast<__ubuf__ uint16_t*>(scratch_ub + 1024u);
+    if (embed_is_fp32) {
+        asc_copy_gm2ub_align(xf_ub, reinterpret_cast<__gm__ float*>(embed_u8) + idx * 256u, 256u * sizeof(float));
+        EPI_FENCE(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        epi_markov_pack_embed_bf16_256(xb_ub, xf_ub);
+        EPI_FENCE(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint16_t*>(x_bf16_gm), xb_ub, 256u * sizeof(uint16_t));
+    } else {
+        asc_copy_gm2ub_align(xb_ub, reinterpret_cast<__gm__ uint16_t*>(embed_u8) + idx * 256u, 256u * sizeof(uint16_t));
+        EPI_FENCE(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+        asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint16_t*>(x_bf16_gm), xb_ub, 256u * sizeof(uint16_t));
+    }
+}
+
+// W8c-3c: Batched bs<=8 Markov embed gather + single contiguous ub2gm (replaces 8 serialized fences with 1!)
+__aicore__ inline void epi_markov_stage_x_bf16_batch(
+        const int64_t* toks, unsigned bs, __gm__ uint8_t* embed_u8, __gm__ bfloat16_t* x_bf16_gm,
+        unsigned embed_is_fp32, __ubuf__ uint8_t* scratch_ub) {
+    __ubuf__ float* xf_ub    = reinterpret_cast<__ubuf__ float*>(scratch_ub);               // 8 * 1,024 = 8,192 B
+    __ubuf__ uint16_t* xb_ub = reinterpret_cast<__ubuf__ uint16_t*>(scratch_ub + 8192u);    // 8 * 512   = 4,096 B
+    if (embed_is_fp32) {
+        for (unsigned r = 0u; r < bs; ++r) {
+            const int32_t word = static_cast<int32_t>(toks[r]);
+            const unsigned idx = (word >= 0 && word < 129280) ? static_cast<unsigned>(word) : 0u;
+            asc_copy_gm2ub_align(xf_ub + r * 256u, reinterpret_cast<__gm__ float*>(embed_u8) + idx * 256u, 1024u);
+        }
+        EPI_FENCE(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        for (unsigned r = 0u; r < bs; ++r) {
+            epi_markov_pack_embed_bf16_256(xb_ub + r * 256u, xf_ub + r * 256u);
+        }
+        EPI_FENCE(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint16_t*>(x_bf16_gm), xb_ub, bs * 512u);
+    } else {
+        for (unsigned r = 0u; r < bs; ++r) {
+            const int32_t word = static_cast<int32_t>(toks[r]);
+            const unsigned idx = (word >= 0 && word < 129280) ? static_cast<unsigned>(word) : 0u;
+            asc_copy_gm2ub_align(xb_ub + r * 256u, reinterpret_cast<__gm__ uint16_t*>(embed_u8) + idx * 256u, 512u);
+        }
+        EPI_FENCE(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+        asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint16_t*>(x_bf16_gm), xb_ub, bs * 512u);
+    }
+}
+
+template <bool WithComm>
+__aicore__ inline void epilogue_logits_and_markov_cube(
+        __gm__ float* x_head_gm,
+        __gm__ uint8_t* b_mx, __gm__ uint8_t* sb_mx,
+        __gm__ float* rows_gm,
+        __gm__ int64_t* anchor_gm,
+        __gm__ uint8_t* embed_u8,
+        __gm__ uint8_t* head_bf16_u8,
+        __gm__ int64_t* proposed_gm,
+        __gm__ int64_t* opt_block_gm,
+        __gm__ uint8_t* ws,
+        unsigned steps, unsigned N, unsigned offset, unsigned embed_is_fp32,
+        unsigned rank, __gm__ uint32_t** wins,
+        unsigned t_beg, unsigned my_vocab_tiles,
+        bool anchor_is_i32 = false) {
+    const unsigned blk = dsv41::cur_block_idx();
+    const unsigned sub = dsv41::cur_sub_block_id();
+
+    __gm__ uint8_t* a_mx = ws + EPI_WS_A_MX8;
+    __gm__ uint8_t* sa_mx = ws + EPI_WS_SA_MX8;
+    auto* buf_gm = reinterpret_cast<__gm__ float*>(ws + EPI_WS_MARKOV_BUF);
+    auto* scores_gm = reinterpret_cast<__gm__ float*>(ws + EPI_WS_MARKOV_SC);
+    __gm__ bfloat16_t* x_bf16_base = reinterpret_cast<__gm__ bfloat16_t*>(buf_gm + 1024u);
+    __gm__ bfloat16_t* head_bf16 = reinterpret_cast<__gm__ bfloat16_t*>(head_bf16_u8);
+
+    uint32_t cur_epoch = 0u, sticky_status = 0u;
+    const bool fast_overlap = (my_vocab_tiles >= 3u && N >= 3072u);
+
+    // Stage 2A + 2B:
+    // - 40 AIVs quantize X & signal AIC via intra flag 12/28
+    // - 32 AICs stream Vocab MXFP8 + 100% (8/8 tiles) of Markov HEAD_BF16 into L1!
+    // - Simultaneously during Stage 2B (~27 us), IDLE AIV pid==0 reads MTE `self`, reads `anchor_gm`, & stages `x_bf16_base`!
+    if ASC_IS_AIV {
+        aiv_quant_x_mx8_5120(x_head_gm, a_mx, sa_mx, blk, sub, steps);
+        const unsigned pid = blk * 2u + sub;
+        if (pid == 0u) {
+            __ubuf__ uint8_t* ub = reinterpret_cast<__ubuf__ uint8_t*>(asc_get_phy_buf_addr(0));
+            if constexpr (WithComm) {
+                __ubuf__ uint32_t* seen_init = reinterpret_cast<__ubuf__ uint32_t*>(ub + 10240u);
+                const uint64_t saved_ctrl = asc_get_ctrl();
+                asc_set_ctrl(saved_ctrl & ~(1ULL << 49));
+                asc_copy_gm2ub_align(seen_init, wins[rank] + rank * kSlotWords, 32u);
+                EPI_FENCE(PIPE_MTE2, PIPE_S, EVENT_ID3);
+                cur_epoch = seen_init[0];
+                sticky_status = seen_init[1];
+                asc_set_ctrl(saved_ctrl);
+            }
+            asc_dcci_single(reinterpret_cast<__gm__ void*>(anchor_gm));
+            if (proposed_gm != nullptr) dcci_no_dsb(proposed_gm, static_cast<uint64_t>(steps) * sizeof(int64_t));
+            if (opt_block_gm != nullptr) dcci_no_dsb(opt_block_gm, static_cast<uint64_t>(1u + steps) * sizeof(int64_t));
+            asc_sync_data_barrier(mem_dsb_t::DSB_DDR);
+            const int64_t anchor_tok = anchor_is_i32
+                ? static_cast<int64_t>(*reinterpret_cast<__gm__ volatile int32_t*>(anchor_gm))
+                : *reinterpret_cast<__gm__ volatile int64_t*>(anchor_gm);
+            if (opt_block_gm != nullptr) {
+                opt_block_gm[0] = anchor_tok;
+            }
+            epi_markov_stage_x_bf16(anchor_tok, embed_u8, x_bf16_base, embed_is_fp32, ub + 12288u);
+            if (fast_overlap) {
+                asc_sync_intra_arrive(PIPE_MTE3, 10);
+            }
+        }
+    }
+    if ASC_IS_AIC {
+        aic_mx8_stream_d5120_dual_preloaded<true, 32u>(
+            a_mx, sa_mx, b_mx, sb_mx, rows_gm, blk, steps, N, t_beg, my_vocab_tiles, head_bf16);
+        if (fast_overlap) {
+            EPI_FENCE(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+            if (blk == 0u) {
+                asc_sync_intra_wait(PIPE_FIX, 10);
+            }
+            asc_sync_inter_arrive(PIPE_FIX, 7);
+            asc_sync_inter_wait(PIPE_FIX, 7);
+            asc_sync_intra_arrive(PIPE_FIX, kSyncTailSt1ToSt3);
+            asc_sync_intra_arrive(PIPE_FIX, static_cast<uint16_t>(kSyncTailSt1ToSt3 + 16u));
+            EPI_FENCE(PIPE_FIX, PIPE_MTE2, EVENT_ID3);
+            EPI_FENCE(PIPE_FIX, PIPE_M, EVENT_ID1);
+        }
+    }
+
+    if (!fast_overlap) {
+        epilogue_rendezvous();
+        if ASC_IS_AIC {
+            __cbuf__ bfloat16_t* w_l1 = reinterpret_cast<__cbuf__ bfloat16_t*>(asc_get_phy_buf_addr(8192));
+            constexpr uint64_t w_cfg = (64ULL << 32) | 0x10001ULL;
+            asc_set_gm2l1_nz_para(w_cfg);
+            for (unsigned t = 0u; t < 8u; ++t) {
+                asc_copy_gm2l1_nd2nz(w_l1 + t * (64u * 256u),
+                                     head_bf16 + (blk * 512u + t * 64u) * 256u,
+                                     256u * sizeof(bfloat16_t),
+                                     asc_load_l2_cache_mode::NOTALLOC_KEEP, 64u, 256u, 0, false);
+            }
+        }
+        if ASC_IS_AIV {
+            const unsigned pid = blk * 2u + sub;
+            const unsigned base_r = pid * 256u;
+            const unsigned valid_n = (base_r >= N) ? 0u : ((base_r + 256u <= N) ? 256u : (N - base_r));
+            __ubuf__ float* rows_ub_base = reinterpret_cast<__ubuf__ float*>(asc_get_phy_buf_addr(16384));
+            if (valid_n > 0u) {
+                for (unsigned s = 0u; s < steps; ++s) {
+                    asc_copy_gm2ub_align(rows_ub_base + s * 256u, rows_gm + s * N + base_r, valid_n * sizeof(float));
+                }
+            }
+        }
+        epilogue_rendezvous();
+    } else {
+        // 64 AIVs load rows_gm into UB[16384..) IN PARALLEL WITH AIC running Step 0 Markov Cube GEMM!
+        if ASC_IS_AIV {
+            const unsigned pid = blk * 2u + sub;
+            const unsigned base_r = pid * 256u;
+            const unsigned valid_n = (base_r >= N) ? 0u : ((base_r + 256u <= N) ? 256u : (N - base_r));
+            __ubuf__ float* rows_ub_base = reinterpret_cast<__ubuf__ float*>(asc_get_phy_buf_addr(16384));
+            asc_sync_intra_wait(PIPE_MTE2, kSyncTailSt1ToSt3);
+            if (valid_n > 0u) {
+                for (unsigned s = 0u; s < steps; ++s) {
+                    asc_copy_gm2ub_align(rows_ub_base + s * 256u, rows_gm + s * N + base_r, valid_n * sizeof(float));
+                }
+            }
+        }
+    }
+
+    for (unsigned st = 0u; st < steps; ++st) {
+        const unsigned sb = st & 1u;
+        __gm__ float* cur_scores = scores_gm + sb * 16384u;
+        __gm__ float* cur_buf = buf_gm + sb * 512u;
+        __gm__ bfloat16_t* cur_x = x_bf16_base + sb * 256u;
+        __gm__ bfloat16_t* nxt_x = x_bf16_base + ((st + 1u) & 1u) * 256u;
+
+        if ASC_IS_AIC {
+            const unsigned bid = blk;
+            __cbuf__ bfloat16_t* x_l1 = reinterpret_cast<__cbuf__ bfloat16_t*>(asc_get_phy_buf_addr(0));
+            __cbuf__ bfloat16_t* w_l1 = reinterpret_cast<__cbuf__ bfloat16_t*>(asc_get_phy_buf_addr(8192));
+            __cbuf__ uint8_t* half_a_base = reinterpret_cast<__cbuf__ uint8_t*>(asc_get_phy_buf_addr(84480));
+            __cbuf__ uint8_t* half_b_base = reinterpret_cast<__cbuf__ uint8_t*>(asc_get_phy_buf_addr(345600));
+            const unsigned last_vt = (my_vocab_tiles >= 3u) ? (my_vocab_tiles - 1u) : 0u;
+            __cbuf__ bfloat16_t* w_banks[4] = {
+                reinterpret_cast<__cbuf__ bfloat16_t*>(half_a_base + ((last_vt + 1u) % 3u) * 87040u),
+                reinterpret_cast<__cbuf__ bfloat16_t*>(half_a_base + ((last_vt + 2u) % 3u) * 87040u),
+                reinterpret_cast<__cbuf__ bfloat16_t*>(half_b_base + (1u - (last_vt & 1u)) * 81920u),
+                reinterpret_cast<__cbuf__ bfloat16_t*>(half_a_base + (last_vt % 3u) * 87040u),
+            };
+            __ca__ bfloat16_t* lhs0 = reinterpret_cast<__ca__ bfloat16_t*>(asc_get_phy_buf_addr(0));
+            __cb__ bfloat16_t* rhs0 = reinterpret_cast<__cb__ bfloat16_t*>(asc_get_phy_buf_addr(0));
+            __cb__ bfloat16_t* rhs1 = rhs0 + 64u * 256u;
+            __cc__ float* acc0 = reinterpret_cast<__cc__ float*>(asc_get_phy_buf_addr(0));
+
+            if (st > 0u) {
+                EPI_FENCE(PIPE_M, PIPE_MTE1, EVENT_ID2);
+            }
+            __cbuf__ bfloat16_t* w_src0 = (my_vocab_tiles >= 3u) ? w_banks[0] : w_l1;
+            __cbuf__ bfloat16_t* w_src1 = (my_vocab_tiles >= 3u) ? (w_banks[0] + 64u * 256u) : (w_l1 + 64u * 256u);
+            asc_copy_l12l0b(rhs0, w_src0, 0, 0, 4, 16, 4, 4);
+            asc_copy_l12l0b(rhs1, w_src1, 0, 0, 4, 16, 4, 4);
+
+            if (st > 0u) {
+                const unsigned prev_sb = (st - 1u) & 1u;
+                if (bid == 0u) {
+                    asc_sync_intra_wait(PIPE_FIX, 8u + prev_sb);
+                }
+                asc_sync_inter_arrive(PIPE_FIX, 9u + prev_sb);
+                asc_sync_inter_wait(PIPE_MTE2, 9u + prev_sb);
+            }
+
+            constexpr uint64_t x_cfg = (16ULL << 32) | 0x10001ULL;
+            asc_set_gm2l1_nz_para(x_cfg);
+            asc_copy_gm2l1_nd2nz(x_l1, cur_x, 256u * sizeof(bfloat16_t),
+                                 asc_load_l2_cache_mode::NORMAL_LAST_VICTIM, 1u, 256u, 0, false);
+            EPI_FENCE(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+            asc_copy_l12l0a(lhs0, x_l1, 0, 0, 1, 16, 1, 1);
+
+            for (unsigned t = 0u; t < 8u; ++t) {
+                const unsigned sl = t & 1u;
+                const event_t ev = sl ? EVENT_ID1 : EVENT_ID0;
+                __cb__ bfloat16_t* rhs = sl ? rhs1 : rhs0;
+                __cc__ float* acc = acc0 + t * 1024u;
+                if (t >= 2u) {
+                    __cbuf__ bfloat16_t* w_src = (my_vocab_tiles >= 3u)
+                                                     ? (w_banks[t >> 1] + (t & 1u) * (64u * 256u))
+                                                     : (w_l1 + t * (64u * 256u));
+                    asc_sync_wait(PIPE_M, PIPE_MTE1, ev);
+                    asc_copy_l12l0b(rhs, w_src, 0, 0, 4, 16, 4, 4);
+                }
+                asc_sync_notify(PIPE_MTE1, PIPE_M, ev);
+                asc_sync_wait(PIPE_MTE1, PIPE_M, ev);
+                if (t != 0u) asc_sync_pipe(PIPE_M);
+                asc_mmad(acc, lhs0, rhs, 16, 256, 64, asc_unit_flag_mode::DISABLE, false, false, true);
+                if (t + 2u < 8u) asc_sync_notify(PIPE_M, PIPE_MTE1, ev);
+
+                // Coalesced 256-float burst write + early sub == 0 wakeup at t == 3!
+                if (t == 3u) {
+                    EPI_FENCE(PIPE_M, PIPE_FIX, EVENT_ID0);
+                    asc_set_l0c_copy_nz_para(1, 0, 0);
+                    asc_copy_l0c2gm(cur_scores + bid * 512u, acc0, 256, 1, 16384, 16,
+                                    asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, asc_unit_flag_mode::DISABLE,
+                                    asc_quant_mode::NoQuant, asc_relu_pre_mode::NONE, false, true, false, false);
+                    asc_sync_intra_arrive(PIPE_FIX, 2u + sb);
+                }
+            }
+            EPI_FENCE(PIPE_M, PIPE_FIX, EVENT_ID1);
+            asc_set_l0c_copy_nz_para(1, 0, 0);
+            asc_copy_l0c2gm(cur_scores + bid * 512u + 256u, acc0 + 4096u, 256, 1, 16384, 16,
+                            asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, asc_unit_flag_mode::DISABLE,
+                            asc_quant_mode::NoQuant, asc_relu_pre_mode::NONE, false, true, false, false);
+            asc_sync_intra_arrive(PIPE_FIX, 18u + sb);
+        }
+
+        if ASC_IS_AIV {
+            const unsigned pid = blk * 2u + sub;
+            const unsigned base_r = pid * 256u;
+            const unsigned valid_n = (base_r >= N) ? 0u : ((base_r + 256u <= N) ? 256u : (N - base_r));
+            __ubuf__ uint8_t* ub = reinterpret_cast<__ubuf__ uint8_t*>(asc_get_phy_buf_addr(0));
+            __ubuf__ float* sc_ub = reinterpret_cast<__ubuf__ float*>(ub);
+            __ubuf__ float* out_ub = reinterpret_cast<__ubuf__ float*>(ub + 2048u);
+            __ubuf__ float* row_ub = reinterpret_cast<__ubuf__ float*>(ub + 16384u) + st * 256u;
+
+            asc_sync_intra_wait(PIPE_MTE2, 2u + sb);
+
+            if (valid_n == 256u || valid_n == 32u) {
+                asc_copy_gm2ub_align(sc_ub, cur_scores + base_r, valid_n * sizeof(float));
+                EPI_FENCE(PIPE_MTE2, PIPE_V, EVENT_ID0);
+                epi_markov_add_max256_vf(out_ub, sc_ub, row_ub,
+                                         static_cast<float>(base_r), static_cast<float>(16384u + base_r),
+                                         (valid_n == 256u) ? 1u : 0u);
+                EPI_FENCE(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            } else if (valid_n == 0u) {
+                EPI_FENCE(PIPE_MTE2, PIPE_S, EVENT_ID0);
+                out_ub[0] = -3.402823466e38f;
+                out_ub[1] = 32768.0f;
+                EPI_FENCE(PIPE_S, PIPE_MTE3, EVENT_ID0);
+            } else {
+                asc_copy_gm2ub_align(sc_ub, cur_scores + base_r, valid_n * sizeof(float));
+                EPI_FENCE(PIPE_MTE2, PIPE_S, EVENT_ID0);
+                float best = -3.402823466e38f;
+                int32_t best_key = 32768;
+                for (unsigned i = 0u; i < valid_n; ++i) {
+                    float v = sc_ub[i] + row_ub[i];
+                    if (v != v) {
+                        if (best_key >= 16384) best_key = static_cast<int32_t>(base_r + i);
+                    } else if (best_key >= 16384 && (best_key == 32768 || v > best)) {
+                        best = v;
+                        best_key = 16384 + static_cast<int32_t>(base_r + i);
+                    }
+                }
+                out_ub[0] = best;
+                out_ub[1] = static_cast<float>(best_key);
+                EPI_FENCE(PIPE_S, PIPE_MTE3, EVENT_ID0);
+            }
+            asc_copy_ub2gm_align(cur_buf + pid * 8u, out_ub, 8u * sizeof(float));
+
+            asc_sync_inter_arrive(PIPE_MTE3, kSyncTailAivInter);
+            asc_sync_inter_wait(PIPE_MTE2, kSyncTailAivInter);
+
+            if (pid == 0u) {
+                __ubuf__ float* all_buf = reinterpret_cast<__ubuf__ float*>(ub + 4096u);
+                __ubuf__ uint32_t* seen = reinterpret_cast<__ubuf__ uint32_t*>(ub + 6144u);
+                __ubuf__ uint32_t* stamp = reinterpret_cast<__ubuf__ uint32_t*>(ub + 6400u);
+                __ubuf__ float* red_ub = reinterpret_cast<__ubuf__ float*>(ub + 6528u);
+                asc_copy_gm2ub_align(all_buf, cur_buf, 64u * 8u * sizeof(float));
+                EPI_FENCE(PIPE_MTE2, PIPE_V, EVENT_ID0);
+                epi_markov_reduce64_vf(red_ub, all_buf);
+                EPI_FENCE(PIPE_V, PIPE_S, EVENT_ID0);
+
+                const float g_best = red_ub[0];
+                const int32_t g_key = static_cast<int32_t>(red_ub[1]);
+                const float val = (g_key < 16384) ? (0.0f / 0.0f) : g_best;
+                const int32_t loc = (g_key < 16384) ? g_key : ((g_key < 32768) ? (g_key - 16384) : 0);
+                const float gid = static_cast<float>(static_cast<int32_t>(offset) + loc);
+                int64_t chosen = 0;
+                const bool is_last = (st + 1u == steps);
+                if constexpr (WithComm) {
+                    chosen = mte_lane0_exchange_pair1_step(
+                        val, gid, rank, wins, seen, stamp, cur_epoch, sticky_status, is_last);
+                } else {
+                    chosen = static_cast<int64_t>(static_cast<int32_t>(offset) + loc);
+                }
+                if (proposed_gm != nullptr) proposed_gm[st] = chosen;
+                if (opt_block_gm != nullptr) opt_block_gm[1u + st] = chosen;
+                if (!is_last) {
+                    epi_markov_stage_x_bf16(chosen, embed_u8, nxt_x, embed_is_fp32, ub + 6656u);
+                    asc_sync_intra_arrive(PIPE_MTE3, 8u + sb);
+                } else {
+                    if (proposed_gm != nullptr) dcci_no_dsb(proposed_gm, static_cast<uint64_t>(steps) * sizeof(int64_t));
+                    if (opt_block_gm != nullptr) dcci_no_dsb(opt_block_gm, static_cast<uint64_t>(1u + steps) * sizeof(int64_t));
+                    asc_sync_data_barrier(mem_dsb_t::DSB_DDR);
+                }
+            }
+        }
+    }
+    asc_sync_pipe(PIPE_ALL);
+}
+
+} // namespace ag_epilogue
+
+namespace ag_epilogue {
+
+template <bool WithComm>
+__aicore__ inline void draft_tail_body(
+        __gm__ uint8_t* h_u8, __gm__ uint8_t* x_u8,
+        __gm__ float* post_gm, __gm__ float* comb_gm,
+        __gm__ float* pre_gm, __gm__ float* norm_gm,
+        __gm__ uint8_t* b_mx, __gm__ uint8_t* sb_mx,
+        __gm__ int64_t* anchor_gm, __gm__ uint8_t* markov_embed_u8, __gm__ uint8_t* markov_head_bf16_u8,
+        __gm__ int64_t* proposed_gm, __gm__ int64_t* opt_block_gm,
+        __gm__ float* opt_out_head_gm, __gm__ float* opt_out_logits_gm,
+        __gm__ uint8_t* ws,
+        unsigned B_in, unsigned steps, unsigned ffn_slots, unsigned x_is_fp32, float eps,
+        unsigned N, unsigned offset, unsigned embed_is_fp32,
+        unsigned rank,
+        __gm__ uint32_t* w0, __gm__ uint32_t* w1, __gm__ uint32_t* w2, __gm__ uint32_t* w3,
+        __gm__ uint32_t* w4, __gm__ uint32_t* w5, __gm__ uint32_t* w6, __gm__ uint32_t* w7,
+        bool anchor_is_i32 = false) {
+    const unsigned blk = dsv41::cur_block_idx();
+    const unsigned total_tiles32 = N >> 5;
+    const unsigned my_tiles = (blk < total_tiles32) ? ((total_tiles32 - blk + 31u) >> 5) : 0u;
+    const unsigned t_beg = blk;
+
+    auto* tmp_ssq = reinterpret_cast<__gm__ float*>(ws + EPI_WS_HEAD_SSQ);
+    auto* x_head_gm = reinterpret_cast<__gm__ float*>(ws + EPI_WS_X_HEAD);
+    __gm__ float* logits_gm = (opt_out_logits_gm != nullptr)
+                                  ? opt_out_logits_gm
+                                  : reinterpret_cast<__gm__ float*>(ws + EPI_WS_DRAFT_LGT);
+
+    epilogue_head_input_and_preload<32u>(
+        h_u8, x_u8, post_gm, comb_gm, pre_gm, norm_gm,
+        x_head_gm, opt_out_head_gm, tmp_ssq, b_mx, sb_mx,
+        B_in, steps, ffn_slots, x_is_fp32, eps, t_beg, my_tiles);
+
+    __gm__ uint32_t* wins[8] = {w0, w1, w2, w3, w4, w5, w6, w7};
+    epilogue_logits_and_markov_cube<WithComm>(
+        x_head_gm, b_mx, sb_mx, logits_gm,
+        anchor_gm, markov_embed_u8, markov_head_bf16_u8,
+        proposed_gm, opt_block_gm, ws,
+        steps, N, offset, embed_is_fp32, rank, wins, t_beg, my_tiles, anchor_is_i32);
+}
+
+
+// ============================================================================
+// Wave-15: Ultra-Fast MXFP4 Multi-Batch Draft Tail (1 <= bs <= 8, 1 <= steps <= 8, T <= 64)
+// - Reuses Target's ALREADY-PACKED lm_b_mx4 (43.96 MB for N=16160 -> 0 extra weight HBM!)
+// - Stage 0: 40-AIV mHC combine + RMSNorm -> x_norm_bf16 + OCP MXFP4 (a_mx4, sa_mx4)
+//            || 32-AIC preload MX4 tile0 + tile1 (10.88 MB hidden behind Stage 0!)
+// - Stage 1: 32-AIC streams remaining MX4 tiles (TN=64, TK=512, Steps=10, 0 disjoint-mt PIPE_M drains),
+//            FixPipe F322BF16 -> L2-hot logits_bf16_gm (1.29 MB) + overlap-preloads 100% (256 KiB)
+//            markov_head_bf16 into L1 on last 2 tiles || 64-AIV preloads x_norm_bf16 into UB + pid==0 anchor/self
+// - Stage 3: Zero-rendezvous transition into L1-resident Markov Cube GEMM (0 disjoint-t PIPE_M drains)
+//            -> 64-AIV Pure-SIMD (markov + coarse_mx4) Top-2/slice -> 64-AIV Exact-BF16 Top-K (8/16) dot rescore
+//            -> pid==0 incremental-pull Lane-0 MTE AllGather + exact Markov walk -> proposed & opt_verify_ids!
+// ============================================================================
+
+// Incremental-pull 2-step Lane-0 MTE [B, 2] FP32 AllGather + NaN-exact Pick (1 <= B <= 8).
+// Uses the exact comm.asc / epilogue.asc lane-0 epoch/bank/sticky-status protocol,
+// pulling each peer's 32/64B payload immediately on doorbell arrival and deferring `self` write to `is_last`.
+__aicore__ inline void mte_lane0_allgather_pairs_pick_fast_step(
+        __ubuf__ float* local_pairs_ub,
+        int64_t* out_tok_reg,
+        unsigned B, unsigned rank, __gm__ uint32_t** windows,
+        __ubuf__ uint8_t* scratch_ub,
+        uint32_t& cur_epoch, uint32_t& sticky_status, bool write_self_now) {
+    const unsigned count_f32 = B * 2u;
+    const unsigned bytes_up32 = ((count_f32 * 4u) + 31u) & ~31u; // 32..64 B for B <= 8
+    const unsigned stride_f32 = bytes_up32 >> 2;                 // 8..16 floats
+
+    __ubuf__ float*    peers = reinterpret_cast<__ubuf__ float*>(scratch_ub);              // 512 B
+    __ubuf__ uint32_t* seen  = reinterpret_cast<__ubuf__ uint32_t*>(peers + kWorld * 16u); // 256 B
+    __ubuf__ uint32_t* stamp = seen + kTableWords;                                         // 32 B
+
+    __gm__ uint32_t* self = windows[rank] + rank * kSlotWords;
+    __ubuf__ float* my_slot = peers + rank * stride_f32;
+    for (unsigned k = 0u; k < count_f32; ++k) my_slot[k] = local_pairs_ub[k];
+    for (unsigned k = count_f32; k < stride_f32; ++k) my_slot[k] = 0.0f;
+
+    asc_sync_pipe(PIPE_MTE3);
+    const uint64_t saved_ctrl = asc_get_ctrl();
+    asc_set_ctrl(saved_ctrl & ~(1ULL << 49));
+
+    uint32_t status = sticky_status;
+    const uint32_t epoch = status ? cur_epoch : (cur_epoch + 1u);
+    cur_epoch = epoch;
+    const uint32_t bank = epoch & 1u;
+    const unsigned inbox = bank * kTableWords;
+    const unsigned offset = kFlagsWords + (bank * kLanes) * kSliceWords;
+
+    stamp[0] = epoch;
+    stamp[1] = status;
+    for (unsigned j = 2u; j < kSlotWords; ++j) stamp[j] = 0u;
+
+    if (status == 0u) {
+        EPI_FENCE(PIPE_S, PIPE_MTE3, EVENT_ID3);
+        asc_copy_ub2gm_align(reinterpret_cast<__gm__ float*>(windows[rank] + offset), my_slot, bytes_up32);
+        EPI_FENCE(PIPE_MTE3, PIPE_S, EVENT_ID3);
+        EPI_FENCE(PIPE_S, PIPE_MTE3, EVENT_ID3);
+        #pragma unroll
+        for (unsigned k = 0u; k < kWorld - 1u; ++k) {
+            const unsigned d = (rank + 1u + k) & (kWorld - 1u);
+            asc_copy_ub2gm_align(windows[d] + inbox + rank * kSlotWords, stamp, 32u);
+        }
+        EPI_FENCE(PIPE_MTE3, PIPE_MTE2, EVENT_ID3);
+        unsigned pulled_mask = (1u << rank);
+        for (unsigned tries = 0u; tries < V41_EPI_MTE_POLL_LIMIT; ++tries) {
+            asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(seen),
+                                 reinterpret_cast<__gm__ uint8_t*>(windows[rank] + inbox),
+                                 1, kTableWords * 4u, 0, 0, false,
+                                 asc_load_l2_cache_mode::NOTALLOC_KEEP,
+                                 kTableWords * 4u, kTableWords * 4u);
+            EPI_FENCE(PIPE_MTE2, PIPE_S, EVENT_ID3);
+            unsigned pending = (~pulled_mask) & 0xFFu;
+            unsigned newly_ready = 0u;
+            while (pending) {
+                const unsigned s = static_cast<unsigned>(__builtin_ctz(pending));
+                pending &= pending - 1u;
+                if (seen[s * kSlotWords] == epoch) newly_ready |= (1u << s);
+            }
+            if (newly_ready) {
+                pulled_mask |= newly_ready;
+                while (newly_ready) {
+                    const unsigned s = static_cast<unsigned>(__builtin_ctz(newly_ready));
+                    newly_ready &= newly_ready - 1u;
+                    asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(peers + s * stride_f32),
+                                         reinterpret_cast<__gm__ uint8_t*>(windows[s] + offset),
+                                         1, bytes_up32, 0, 0, false,
+                                         asc_load_l2_cache_mode::NOTALLOC_KEEP,
+                                         bytes_up32, bytes_up32);
+                }
+            }
+            if (pulled_mask == 0xFFu) break;
+            EPI_FENCE(PIPE_S, PIPE_MTE2, EVENT_ID3);
+        }
+        if (pulled_mask != 0xFFu) {
+            status = 0x7fc00100U | (~pulled_mask & 0xFFu);
+            sticky_status = status;
+        } else if (write_self_now) {
+            asc_copy_ub2gm_align(self, stamp, 32u);
+        }
+    } else if (write_self_now) {
+        EPI_FENCE(PIPE_S, PIPE_MTE3, EVENT_ID3);
+        asc_copy_ub2gm_align(self, stamp, 32u);
+    }
+
+    if (status != 0u) {
+        stamp[1] = status;
+        EPI_FENCE(PIPE_S, PIPE_MTE3, EVENT_ID3);
+        asc_copy_ub2gm_align(self, stamp, 32u);
+        for (unsigned b = 0u; b < B; ++b) {
+            out_tok_reg[b] = static_cast<int64_t>(static_cast<int32_t>(local_pairs_ub[b * 2u + 1u]));
+        }
+        asc_sync_pipe(PIPE_ALL);
+    } else {
+        EPI_FENCE(PIPE_MTE2, PIPE_S, EVENT_ID3);
+        for (unsigned b = 0u; b < B; ++b) {
+            out_tok_reg[b] = winner_rank8_strided_ub(peers, b, stride_f32);
+        }
+    }
+    asc_set_ctrl(saved_ctrl);
+}
+
+using dsv41::vf_mx4_encode_128_nz_tile;
+
+// Pure-SIMD Markov+CoarseMX4 Top-2 extractor per 256-col (or 32-col tail) AIV slice (ZERO PIPE_V->PIPE_S stall!).
+// Packs 8 x 32b words to out_ub: [v0, v1, m0, m1, i0, i1, nan_i, 0], mapping NaN -> +inf so NaNs always enter rescore!
+__simd_vf__ inline void epi_markov_add_bf16_top2_vf(
+        __ubuf__ float* out_ub, __ubuf__ float* sc, __ubuf__ bfloat16_t* row_bf16,
+        int32_t base_r, int32_t N, unsigned full256) {
+    vector_bool all = asc_create_mask_b32(PAT_ALL);
+    vector_bool m8  = asc_create_mask_b32(PAT_VL8);
+    vector_int32_t lane = asc_arange(int32_t(0));
+    vector_float zero = asc_duplicate_scalar(0.0f, all);
+    vector_float neg_inf = asc_duplicate_scalar(-__builtin_inff(), all);
+    vector_float pos_inf = asc_duplicate_scalar(__builtin_inff(), all);
+    vector_int32_t big_i = asc_duplicate_scalar(int32_t(0x7fffffff), all);
+    vector_int32_t v_n = asc_duplicate_scalar(N, all);
+
+    vector_float mx0, mx1, mk0, mk1;
+    vector_int32_t wi0, wi1, nan_i;
+
+    if (full256) {
+        vector_float s0 = asc_loadalign(sc + 0u);
+        vector_float s1 = asc_loadalign(sc + 64u);
+        vector_float s2 = asc_loadalign(sc + 128u);
+        vector_float s3 = asc_loadalign(sc + 192u);
+        vector_float b0 = asc_bfloat162float(asc_loadalign_unpack(row_bf16 + 0u), all, ASC_POSITION_EVEN);
+        vector_float b1 = asc_bfloat162float(asc_loadalign_unpack(row_bf16 + 64u), all, ASC_POSITION_EVEN);
+        vector_float b2 = asc_bfloat162float(asc_loadalign_unpack(row_bf16 + 128u), all, ASC_POSITION_EVEN);
+        vector_float b3 = asc_bfloat162float(asc_loadalign_unpack(row_bf16 + 192u), all, ASC_POSITION_EVEN);
+
+        vector_float vr0 = asc_add(s0, b0, all);
+        vector_float vr1 = asc_add(s1, b1, all);
+        vector_float vr2 = asc_add(s2, b2, all);
+        vector_float vr3 = asc_add(s3, b3, all);
+
+        vector_int32_t idx0 = asc_add_scalar(lane, base_r, all);
+        vector_int32_t idx1 = asc_add_scalar(lane, base_r + 64, all);
+        vector_int32_t idx2 = asc_add_scalar(lane, base_r + 128, all);
+        vector_int32_t idx3 = asc_add_scalar(lane, base_r + 192, all);
+
+        vector_bool ok0 = asc_eq(vr0, vr0, all);
+        vector_bool ok1 = asc_eq(vr1, vr1, all);
+        vector_bool ok2 = asc_eq(vr2, vr2, all);
+        vector_bool ok3 = asc_eq(vr3, vr3, all);
+
+        vector_int32_t n0 = asc_select(big_i, idx0, ok0);
+        vector_int32_t n1 = asc_select(big_i, idx1, ok1);
+        vector_int32_t n2 = asc_select(big_i, idx2, ok2);
+        vector_int32_t n3 = asc_select(big_i, idx3, ok3);
+        nan_i = asc_duplicate(asc_reduce_min(asc_min(asc_min(n0, n1, all), asc_min(n2, n3, all), all), all), all);
+        nan_i = asc_select(nan_i, v_n, asc_lt(nan_i, v_n, all));
+
+        vector_float v0 = asc_select(vr0, pos_inf, ok0);
+        vector_float v1 = asc_select(vr1, pos_inf, ok1);
+        vector_float v2 = asc_select(vr2, pos_inf, ok2);
+        vector_float v3 = asc_select(vr3, pos_inf, ok3);
+
+        mx0 = asc_duplicate(asc_reduce_max(asc_max(asc_max(v0, v1, all), asc_max(v2, v3, all), all), all), all);
+        vector_int32_t c0 = asc_select(idx0, big_i, asc_eq(v0, mx0, all));
+        vector_int32_t c1 = asc_select(idx1, big_i, asc_eq(v1, mx0, all));
+        vector_int32_t c2 = asc_select(idx2, big_i, asc_eq(v2, mx0, all));
+        vector_int32_t c3 = asc_select(idx3, big_i, asc_eq(v3, mx0, all));
+        wi0 = asc_duplicate(asc_reduce_min(asc_min(asc_min(c0, c1, all), asc_min(c2, c3, all), all), all), all);
+
+        vector_bool h0_0 = asc_eq(idx0, wi0, all);
+        vector_bool h0_1 = asc_eq(idx1, wi0, all);
+        vector_bool h0_2 = asc_eq(idx2, wi0, all);
+        vector_bool h0_3 = asc_eq(idx3, wi0, all);
+        mk0 = asc_duplicate(asc_reduce_sum(
+            asc_add(asc_add(asc_select(s0, zero, h0_0), asc_select(s1, zero, h0_1), all),
+                    asc_add(asc_select(s2, zero, h0_2), asc_select(s3, zero, h0_3), all), all), all), all);
+
+        v0 = asc_select(neg_inf, v0, h0_0); idx0 = asc_select(big_i, idx0, h0_0);
+        v1 = asc_select(neg_inf, v1, h0_1); idx1 = asc_select(big_i, idx1, h0_1);
+        v2 = asc_select(neg_inf, v2, h0_2); idx2 = asc_select(big_i, idx2, h0_2);
+        v3 = asc_select(neg_inf, v3, h0_3); idx3 = asc_select(big_i, idx3, h0_3);
+
+        mx1 = asc_duplicate(asc_reduce_max(asc_max(asc_max(v0, v1, all), asc_max(v2, v3, all), all), all), all);
+        vector_int32_t d0 = asc_select(idx0, big_i, asc_eq(v0, mx1, all));
+        vector_int32_t d1 = asc_select(idx1, big_i, asc_eq(v1, mx1, all));
+        vector_int32_t d2 = asc_select(idx2, big_i, asc_eq(v2, mx1, all));
+        vector_int32_t d3 = asc_select(idx3, big_i, asc_eq(v3, mx1, all));
+        wi1 = asc_duplicate(asc_reduce_min(asc_min(asc_min(d0, d1, all), asc_min(d2, d3, all), all), all), all);
+
+        vector_bool h1_0 = asc_eq(idx0, wi1, all);
+        vector_bool h1_1 = asc_eq(idx1, wi1, all);
+        vector_bool h1_2 = asc_eq(idx2, wi1, all);
+        vector_bool h1_3 = asc_eq(idx3, wi1, all);
+        mk1 = asc_duplicate(asc_reduce_sum(
+            asc_add(asc_add(asc_select(s0, zero, h1_0), asc_select(s1, zero, h1_1), all),
+                    asc_add(asc_select(s2, zero, h1_2), asc_select(s3, zero, h1_3), all), all), all), all);
+    } else {
+        vector_bool in32 = asc_lt(lane, asc_duplicate_scalar(int32_t(32), all), all);
+        vector_float s0 = asc_select(asc_loadalign(sc), zero, in32);
+        vector_float b0 = asc_select(asc_bfloat162float(asc_loadalign_unpack(row_bf16), all, ASC_POSITION_EVEN), zero, in32);
+        vector_float vr0 = asc_select(asc_add(s0, b0, all), neg_inf, in32);
+        vector_int32_t idx0 = asc_select(asc_add_scalar(lane, base_r, all), big_i, in32);
+
+        vector_bool ok0 = asc_eq(vr0, vr0, all);
+        nan_i = asc_duplicate(asc_reduce_min(asc_select(big_i, idx0, ok0), all), all);
+        nan_i = asc_select(nan_i, v_n, asc_lt(nan_i, v_n, all));
+
+        vector_float v0 = asc_select(vr0, pos_inf, ok0);
+        v0 = asc_select(v0, neg_inf, in32);
+
+        mx0 = asc_duplicate(asc_reduce_max(v0, all), all);
+        wi0 = asc_duplicate(asc_reduce_min(asc_select(idx0, big_i, asc_eq(v0, mx0, all)), all), all);
+        vector_bool h0_0 = asc_eq(idx0, wi0, all);
+        mk0 = asc_duplicate(asc_reduce_sum(asc_select(s0, zero, h0_0), all), all);
+
+        v0 = asc_select(neg_inf, v0, h0_0);
+        idx0 = asc_select(big_i, idx0, h0_0);
+        mx1 = asc_duplicate(asc_reduce_max(v0, all), all);
+        wi1 = asc_duplicate(asc_reduce_min(asc_select(idx0, big_i, asc_eq(v0, mx1, all)), all), all);
+        vector_bool h1_0 = asc_eq(idx0, wi1, all);
+        mk1 = asc_duplicate(asc_reduce_sum(asc_select(s0, zero, h1_0), all), all);
+    }
+
+    wi0 = asc_select(wi0, v_n, asc_lt(wi0, v_n, all));
+    wi1 = asc_select(wi1, v_n, asc_lt(wi1, v_n, all));
+
+    vector_uint32_t res_u = asc_duplicate_scalar(0u, all);
+    res_u = asc_select(reinterpret_cast<vector_uint32_t&>(mx0),   res_u, asc_eq(lane, asc_duplicate_scalar(int32_t(0), all), all));
+    res_u = asc_select(reinterpret_cast<vector_uint32_t&>(mx1),   res_u, asc_eq(lane, asc_duplicate_scalar(int32_t(1), all), all));
+    res_u = asc_select(reinterpret_cast<vector_uint32_t&>(mk0),   res_u, asc_eq(lane, asc_duplicate_scalar(int32_t(2), all), all));
+    res_u = asc_select(reinterpret_cast<vector_uint32_t&>(mk1),   res_u, asc_eq(lane, asc_duplicate_scalar(int32_t(3), all), all));
+    res_u = asc_select(reinterpret_cast<vector_uint32_t&>(wi0),   res_u, asc_eq(lane, asc_duplicate_scalar(int32_t(4), all), all));
+    res_u = asc_select(reinterpret_cast<vector_uint32_t&>(wi1),   res_u, asc_eq(lane, asc_duplicate_scalar(int32_t(5), all), all));
+    res_u = asc_select(reinterpret_cast<vector_uint32_t&>(nan_i), res_u, asc_eq(lane, asc_duplicate_scalar(int32_t(6), all), all));
+    asc_storealign(reinterpret_cast<__ubuf__ uint32_t*>(out_ub), res_u, m8);
+}
+
+// Pure-SIMD Top-K (K = 8 or 16) extractor over 128 candidates packed in cur_buf_r[64 AIVs * 8 words]
+// = [v0, v1, m0, m1, i0, i1, nan_i, 0]. Writes matching indices + exact Markov scores!
+__simd_vf__ inline void vf_pick_topK_from_128(
+        __ubuf__ int32_t* top_i, __ubuf__ float* top_m,
+        __ubuf__ float* cur_buf_r, int32_t N, unsigned K) {
+    vector_bool all = asc_create_mask_b32(PAT_ALL);
+    vector_int32_t lane = asc_arange(int32_t(0));
+    vector_uint32_t lane_u = reinterpret_cast<vector_uint32_t&>(lane);
+    vector_uint32_t g_v0 = asc_shiftleft_scalar(asc_and(lane_u, asc_duplicate_scalar(7u, all), all), 3, all);
+    vector_uint32_t g_v1 = asc_add_scalar(g_v0, 1u, all);
+    vector_uint32_t g_m0 = asc_add_scalar(g_v0, 2u, all);
+    vector_uint32_t g_m1 = asc_add_scalar(g_v0, 3u, all);
+    vector_uint32_t g_i0 = asc_add_scalar(g_v0, 4u, all);
+    vector_uint32_t g_i1 = asc_add_scalar(g_v0, 5u, all);
+    vector_uint32_t blk8_u = asc_shiftright_scalar(lane_u, 3, all);
+    vector_int32_t blk8 = reinterpret_cast<vector_int32_t&>(blk8_u);
+
+    vector_float zero = asc_duplicate_scalar(0.0f, all);
+    vector_float neg_inf = asc_duplicate_scalar(-__builtin_inff(), all);
+    vector_int32_t big_i = asc_duplicate_scalar(int32_t(0x7fffffff), all);
+    vector_int32_t v_n = asc_duplicate_scalar(N, all);
+
+    vector_float vals0 = neg_inf, vals1 = neg_inf;
+    vector_float ms0 = zero, ms1 = zero;
+    vector_uint32_t idxs0_u = reinterpret_cast<vector_uint32_t&>(big_i);
+    vector_uint32_t idxs1_u = reinterpret_cast<vector_uint32_t&>(big_i);
+
+    #pragma unroll
+    for (unsigned k = 0u; k < 8u; ++k) {
+        vector_float cf = asc_loadalign(cur_buf_r + k * 64u);
+        vector_uint32_t cu = reinterpret_cast<vector_uint32_t&>(cf);
+        vector_bool mk = asc_eq(blk8, asc_duplicate_scalar(static_cast<int32_t>(k), all), all);
+        vals0   = asc_select(asc_gather(cf, g_v0), vals0,   mk);
+        vals1   = asc_select(asc_gather(cf, g_v1), vals1,   mk);
+        ms0     = asc_select(asc_gather(cf, g_m0), ms0,     mk);
+        ms1     = asc_select(asc_gather(cf, g_m1), ms1,     mk);
+        idxs0_u = asc_select(asc_gather(cu, g_i0), idxs0_u, mk);
+        idxs1_u = asc_select(asc_gather(cu, g_i1), idxs1_u, mk);
+    }
+
+    vector_int32_t idxs0 = reinterpret_cast<vector_int32_t&>(idxs0_u);
+    vector_int32_t idxs1 = reinterpret_cast<vector_int32_t&>(idxs1_u);
+    vector_bool valid0 = asc_lt(idxs0, v_n, all);
+    vector_bool valid1 = asc_lt(idxs1, v_n, all);
+    vals0 = asc_select(vals0, neg_inf, valid0);
+    vals1 = asc_select(vals1, neg_inf, valid1);
+    ms0   = asc_select(ms0,   zero,    valid0);
+    ms1   = asc_select(ms1,   zero,    valid1);
+    idxs0 = asc_select(idxs0, big_i,   valid0);
+    idxs1 = asc_select(idxs1, big_i,   valid1);
+
+    vector_int32_t out_i = big_i;
+    vector_float out_m = zero;
+    for (unsigned r = 0u; r < K; ++r) {
+        vector_float mx = asc_duplicate(asc_reduce_max(asc_max(vals0, vals1, all), all), all);
+        vector_int32_t c0 = asc_select(idxs0, big_i, asc_eq(vals0, mx, all));
+        vector_int32_t c1 = asc_select(idxs1, big_i, asc_eq(vals1, mx, all));
+        vector_int32_t win_i = asc_duplicate(asc_reduce_min(asc_min(c0, c1, all), all), all);
+
+        vector_bool h0 = asc_eq(idxs0, win_i, all);
+        vector_bool h1 = asc_eq(idxs1, win_i, all);
+        vector_float win_m = asc_duplicate(
+            asc_reduce_sum(asc_add(asc_select(ms0, zero, h0), asc_select(ms1, zero, h1), all), all), all);
+
+        vector_bool is_r = asc_eq(lane, asc_duplicate_scalar(static_cast<int32_t>(r), all), all);
+        out_i = asc_select(win_i, out_i, is_r);
+        out_m = asc_select(win_m, out_m, is_r);
+
+        vals0 = asc_select(neg_inf, vals0, h0);
+        idxs0 = asc_select(big_i,   idxs0, h0);
+        vals1 = asc_select(neg_inf, vals1, h1);
+        idxs1 = asc_select(big_i,   idxs1, h1);
+    }
+    asc_storealign(reinterpret_cast<__ubuf__ uint32_t*>(top_i), reinterpret_cast<vector_uint32_t&>(out_i), all);
+    asc_storealign(top_m, out_m, all);
+}
+
+using dsv41::aic_load_mx4_tile_packed;
+
+// 32-AIC Multi-Batch MXFP4 Streamer for Draft Tail (1 <= T <= 64, m_tiles <= 4):
+// - L1 (510 KiB <= 512 KiB): x_all [0..160K), xs_all [160K..170K), tile0 [170K..340K) & tile1 [340K..510K) PRELOADED!
+// - Hoisted L1->L0B outside mt loop + ZERO disjoint-mt PIPE_M drains (1 drain per k-step i > 0)!
+// - Direct FixPipe F322BF16 -> L2-hot logits_bf16_gm[T, N] (+ optional FP32 opt_out_logits_gm)!
+// - Overlaps 100% (256 KiB = 5+3 tiles) of markov_head_bf16 preload into tile0/tile1 during the last 2 MX4 tiles!
+__aicore__ inline void aic_mx4_stream_d5120_draft_mb(
+        __gm__ uint8_t* a_mx4, __gm__ uint8_t* sa_mx4,
+        __gm__ uint8_t* b_packed,
+        __gm__ bfloat16_t* logits_bf16_gm,
+        __gm__ float* opt_out_logits_gm,
+        __gm__ bfloat16_t* markov_head_bf16,
+        unsigned blk, unsigned T, unsigned m_tiles, unsigned N,
+        unsigned t_beg, unsigned my_tiles, bool fast_markov_preload) {
+    // Non-blocking collection of 40 Stage-0 AIVs -> gated on PIPE_MTE2 AFTER Stage-0 tile0+tile1 preloads!
+    asc_sync_intra_wait(PIPE_FIX, kSyncTailSt0Intra);
+    if ((blk & 3u) == 0u) {
+        asc_sync_intra_wait(PIPE_FIX, static_cast<uint16_t>(kSyncTailSt0Intra + 16u));
+    }
+    asc_sync_inter_arrive(PIPE_FIX, kSyncTailSt0InterAic);
+    asc_sync_inter_wait(PIPE_MTE2, kSyncTailSt0InterAic);
+
+    if (my_tiles == 0u) return;
+
+    constexpr unsigned TM = 16u, TK = 512u, TN = 64u, Steps = 10u;
+    constexpr unsigned AX = (TM * TK) / 2u;           // 4,096 B
+    constexpr unsigned SA_SZ = (TM * TK) / 32u;       // 256 B
+    constexpr unsigned A_TILE_BYTES = Steps * AX;     // 40,960 B
+    constexpr unsigned SA_TILE_BYTES = Steps * SA_SZ; // 2,560 B
+    constexpr unsigned BW = (TN * TK) / 2u;           // 16,384 B
+    constexpr unsigned SB_SZ = (TN * TK) / 32u;       // 1,024 B
+    constexpr unsigned WS_BYTES = Steps * SB_SZ;      // 10,240 B
+
+    __cbuf__ uint8_t* x_all  = reinterpret_cast<__cbuf__ uint8_t*>(asc_get_phy_buf_addr(0));
+    __cbuf__ uint8_t* xs_all = reinterpret_cast<__cbuf__ uint8_t*>(asc_get_phy_buf_addr(163840));
+    __cbuf__ uint8_t* tile0  = reinterpret_cast<__cbuf__ uint8_t*>(asc_get_phy_buf_addr(174080)); // preloaded!
+    __cbuf__ uint8_t* tile1  = reinterpret_cast<__cbuf__ uint8_t*>(asc_get_phy_buf_addr(348160)); // preloaded if my_tiles>1!
+
+    __ca__ MX4Code* lhs0 = reinterpret_cast<__ca__ MX4Code*>(asc_get_phy_buf_addr(0));
+    __ca__ MX4Code* lhs1 = reinterpret_cast<__ca__ MX4Code*>(asc_get_phy_buf_addr(AX));
+    __cb__ MX4Code* rhs0 = reinterpret_cast<__cb__ MX4Code*>(asc_get_phy_buf_addr(0));
+    __cb__ MX4Code* rhs1 = reinterpret_cast<__cb__ MX4Code*>(asc_get_phy_buf_addr(BW));
+
+    asc_copy_gm2l1_align(x_all, a_mx4, 1, m_tiles * A_TILE_BYTES, 0, 0, false,
+                         asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
+                         m_tiles * A_TILE_BYTES, m_tiles * A_TILE_BYTES);
+    asc_copy_gm2l1_align(xs_all, sa_mx4, 1, m_tiles * SA_TILE_BYTES, 0, 0, false,
+                         asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
+                         m_tiles * SA_TILE_BYTES, m_tiles * SA_TILE_BYTES);
+    // PIPE_MTE2 is FIFO: EVENT_ID2 covers tile0 (+ tile1) + x_all + xs_all!
+    asc_sync_notify(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+    if (my_tiles > 1u) {
+        asc_sync_notify(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
+    }
+
+    const unsigned total_ksteps = my_tiles * Steps;
+    const unsigned total_msteps = total_ksteps * m_tiles;
+    unsigned kstep = 0u;
+    unsigned mstep = 0u;
+
+    for (unsigned local_idx = 0u; local_idx < my_tiles; ++local_idx) {
+        const unsigned t = t_beg + local_idx;
+        const event_t cur_ev = (local_idx & 1u) ? EVENT_ID3 : EVENT_ID2;
+        __cbuf__ uint8_t* cur_tile = (local_idx & 1u) ? tile1 : tile0;
+        __cbuf__ uint8_t* cur_ws = cur_tile;
+        __cbuf__ uint8_t* cur_wb = cur_tile + WS_BYTES;
+        const unsigned cbank = local_idx & 1u;
+        const event_t ev_fix = cbank ? EVENT_ID6 : EVENT_ID5;
+
+        asc_sync_wait(PIPE_MTE2, PIPE_MTE1, cur_ev);
+        if (local_idx >= 2u) asc_sync_wait(PIPE_FIX, PIPE_M, ev_fix);
+
+        for (unsigned i = 0u; i < Steps; ++i, ++kstep) {
+            const unsigned r_slot = kstep & 1u;
+            const event_t ev_r = r_slot ? EVENT_ID3 : EVENT_ID2;
+            __cb__ MX4Code* r = r_slot ? rhs1 : rhs0;
+            if (kstep >= 2u) asc_sync_wait(PIPE_M, PIPE_MTE1, ev_r);
+            asc_copy_l12l0b_mx(reinterpret_cast<uint64_t>(r) / 16u,
+                               reinterpret_cast<__cbuf__ MXScale*>(cur_ws + i * SB_SZ),
+                               0, 0, TN / 16u, TK / 64u, TK / 64u, TK / 64u);
+            asc_copy_l12l0b(r, reinterpret_cast<__cbuf__ MX4Code*>(cur_wb + i * BW),
+                            0, 0, TN / 16u, TK / 64u, TN / 16u, TN / 16u);
+            if (i == Steps - 1u) {
+                if (local_idx + 2u < my_tiles) {
+                    EPI_FENCE(PIPE_MTE1, PIPE_MTE2, cur_ev);
+                    aic_load_mx4_tile_packed(cur_tile, b_packed, t + 2u);
+                    asc_sync_notify(PIPE_MTE2, PIPE_MTE1, cur_ev);
+                } else if (fast_markov_preload) {
+                    constexpr uint64_t w_cfg = (64ULL << 32) | 0x10001ULL;
+                    EPI_FENCE(PIPE_MTE1, PIPE_MTE2, cur_ev);
+                    asc_set_gm2l1_nz_para(w_cfg);
+                    if (local_idx + 2u == my_tiles) {
+                        __cbuf__ bfloat16_t* wb0 = reinterpret_cast<__cbuf__ bfloat16_t*>(cur_tile);
+                        for (unsigned mt_w = 0u; mt_w < 5u; ++mt_w) {
+                            asc_copy_gm2l1_nd2nz(wb0 + mt_w * (64u * 256u),
+                                                 markov_head_bf16 + (blk * 512u + mt_w * 64u) * 256u,
+                                                 256u * sizeof(bfloat16_t),
+                                                 asc_load_l2_cache_mode::NOTALLOC_KEEP, 64u, 256u, 0, false);
+                        }
+                    } else {
+                        __cbuf__ bfloat16_t* wb1 = reinterpret_cast<__cbuf__ bfloat16_t*>(cur_tile);
+                        for (unsigned mt_w = 0u; mt_w < 3u; ++mt_w) {
+                            asc_copy_gm2l1_nd2nz(wb1 + mt_w * (64u * 256u),
+                                                 markov_head_bf16 + (blk * 512u + (5u + mt_w) * 64u) * 256u,
+                                                 256u * sizeof(bfloat16_t),
+                                                 asc_load_l2_cache_mode::NOTALLOC_KEEP, 64u, 256u, 0, false);
+                        }
+                    }
+                }
+            }
+            EPI_FENCE(PIPE_MTE1, PIPE_M, ev_r);
+
+            for (unsigned mt = 0u; mt < m_tiles; ++mt, ++mstep) {
+                const unsigned l_slot = mstep & 1u;
+                const event_t ev_l = l_slot ? EVENT_ID1 : EVENT_ID0;
+                __ca__ MX4Code* l = l_slot ? lhs1 : lhs0;
+                __cc__ float* acc = reinterpret_cast<__cc__ float*>(asc_get_phy_buf_addr((cbank * 4u + mt) * 4096u));
+                if (mstep >= 2u) asc_sync_wait(PIPE_M, PIPE_MTE1, ev_l);
+                asc_copy_l12l0a(l, reinterpret_cast<__cbuf__ MX4Code*>(x_all + mt * A_TILE_BYTES + i * AX),
+                                0, 0, 1, TK / 64u, 1, 1);
+                asc_copy_l12l0a_mx(reinterpret_cast<uint64_t>(l) / 16u,
+                                   reinterpret_cast<__cbuf__ MXScale*>(xs_all + mt * SA_TILE_BYTES + i * SA_SZ),
+                                   0, 0, 1, TK / 64u, TK / 64u, TK / 64u);
+                EPI_FENCE(PIPE_MTE1, PIPE_M, ev_l);
+                // Drain PIPE_M ONCE per k-step (i > 0, mt == 0); disjoint acc[0..m_tiles-1] pipeline back-to-back!
+                if (i != 0u && mt == 0u) asc_sync_pipe(PIPE_M);
+                asc_mmad_mx(acc, l, r, TM, TK, TN, asc_unit_flag_mode::DISABLE, true, false, i == 0u);
+                if (mstep + 2u < total_msteps) asc_sync_notify(PIPE_M, PIPE_MTE1, ev_l);
+            }
+            if (kstep + 2u < total_ksteps) asc_sync_notify(PIPE_M, PIPE_MTE1, ev_r);
+        }
+
+        EPI_FENCE(PIPE_M, PIPE_FIX, EVENT_ID0);
+        asc_set_l0c_copy_nz_para(1, 0, 0);
+        const unsigned n0 = t * 64u;
+        const unsigned valid_n = (n0 + 64u <= N) ? 64u : (N - n0);
+        for (unsigned mt = 0u; mt < m_tiles; ++mt) {
+            const unsigned b0 = mt * 16u;
+            const unsigned rows_mt = ((T - b0) < 16u) ? (T - b0) : 16u;
+            __cc__ float* acc = reinterpret_cast<__cc__ float*>(asc_get_phy_buf_addr((cbank * 4u + mt) * 4096u));
+            asc_copy_l0c2gm(logits_bf16_gm + static_cast<uint64_t>(b0) * N + static_cast<uint64_t>(n0),
+                            acc, valid_n, rows_mt, N, TM,
+                            asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, asc_unit_flag_mode::DISABLE,
+                            asc_quant_mode::F322BF16, asc_relu_pre_mode::NONE, false, true, false, false);
+            if (opt_out_logits_gm != nullptr) {
+                asc_copy_l0c2gm(opt_out_logits_gm + static_cast<uint64_t>(b0) * N + static_cast<uint64_t>(n0),
+                                acc, valid_n, rows_mt, N, TM,
+                                asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, asc_unit_flag_mode::DISABLE,
+                                asc_quant_mode::NoQuant, asc_relu_pre_mode::NONE, false, true, false, false);
+            }
+        }
+        if (local_idx + 2u < my_tiles) {
+            asc_sync_notify(PIPE_FIX, PIPE_M, ev_fix);
+        }
+    }
+}
+
+template <bool WithComm>
+__aicore__ inline void draft_tail_mx4_mb_body(
+        __gm__ uint8_t* h_u8,
+        __gm__ float* pre_gm,
+        __gm__ uint8_t* norm_u8,
+        __gm__ uint8_t* b_mx4,
+        __gm__ bfloat16_t* w_bf16,
+        __gm__ int64_t* anchor_gm,
+        __gm__ uint8_t* markov_embed_u8,
+        __gm__ uint8_t* markov_head_bf16_u8,
+        __gm__ int64_t* proposed_gm,
+        __gm__ int64_t* opt_block_gm,
+        __gm__ float* opt_out_head_gm,
+        __gm__ float* opt_out_logits_gm,
+        __gm__ float* opt_out_pairs_gm,
+        __gm__ uint8_t* ws,
+        unsigned bs, unsigned steps, uint32_t flags,
+        unsigned N, unsigned offset, float eps,
+        unsigned rank,
+        __gm__ uint32_t* w0, __gm__ uint32_t* w1, __gm__ uint32_t* w2, __gm__ uint32_t* w3,
+        __gm__ uint32_t* w4, __gm__ uint32_t* w5, __gm__ uint32_t* w6, __gm__ uint32_t* w7) {
+    const unsigned blk = dsv41::cur_block_idx();
+    const unsigned sub = dsv41::cur_sub_block_id();
+    const unsigned pid = blk * 2u + sub;
+    const unsigned T = bs * steps;
+    const unsigned m_tiles = (T + 15u) >> 4;
+    const unsigned embed_is_fp32 = (flags & MX4_FLAG_EMBED_FP32) ? 1u : 0u;
+    const unsigned norm_is_bf16  = (flags & MX4_FLAG_NORM_BF16)  ? 1u : 0u;
+    const bool use_top16 = (flags & MX4_FLAG_TOP16) != 0u;
+    const bool do_rescore = (w_bf16 != nullptr);
+
+    const unsigned K_rescore = use_top16 ? 16u : 8u;
+    const unsigned splits = (use_top16 && bs <= 4u) ? 16u : 8u;
+    const unsigned cands_per_aiv = K_rescore / splits; // 1 (K=8, or K=16 & bs<=4), or 2 (K=16 & bs=5..8)
+    const unsigned active_aivs = bs * splits;          // <= 64
+
+    const unsigned total_tiles64 = (N + 63u) >> 6;
+    const unsigned base_t = total_tiles64 >> 5;
+    const unsigned rem_t = total_tiles64 & 31u;
+    const unsigned my_tiles = base_t + ((blk < rem_t) ? 1u : 0u);
+    const unsigned t_beg = blk * base_t + ((blk < rem_t) ? blk : rem_t);
+    const bool fast_markov_preload = (total_tiles64 >= 64u);
+
+    auto* tmp_ssq         = reinterpret_cast<__gm__ float*>(ws + MX4_MB_WS_SSQ);
+    __gm__ uint8_t* a_mx4 = ws + MX4_MB_WS_A;
+    __gm__ uint8_t* sa_mx4= ws + MX4_MB_WS_SA;
+    auto* x_norm_bf16     = reinterpret_cast<__gm__ bfloat16_t*>(ws + MX4_MB_WS_X_BF16);
+    auto* buf_gm          = reinterpret_cast<__gm__ float*>(ws + MX4_MB_WS_MARKOV_BUF);
+    auto* x_bf16_base     = reinterpret_cast<__gm__ bfloat16_t*>(ws + MX4_MB_WS_MARKOV_BUF + 32768u);
+    auto* rescore_gm      = reinterpret_cast<__gm__ float*>(ws + MX4_MB_WS_MARKOV_BUF + 49152u);
+    auto* scores_gm       = reinterpret_cast<__gm__ float*>(ws + MX4_MB_WS_MARKOV_SC);
+    auto* logits_bf16_gm  = reinterpret_cast<__gm__ bfloat16_t*>(ws + MX4_MB_WS_LGT_BF16);
+    auto* head_bf16       = reinterpret_cast<__gm__ bfloat16_t*>(markov_head_bf16_u8);
+    __gm__ uint32_t* wins[8] = {w0, w1, w2, w3, w4, w5, w6, w7};
+
+    // =========================================================================
+    // Stage 0: 32 AICs preload MX4 tile0 + tile1 (10.88 MB) into L1[174080/348160]
+    //          || 40 AIVs mHC combine + RMSNorm -> x_norm_bf16 + OCP MXFP4 (a_mx4, sa_mx4)
+    // =========================================================================
+    if ASC_IS_AIC {
+        if (my_tiles > 0u) {
+            aic_load_mx4_tile_packed(reinterpret_cast<__cbuf__ uint8_t*>(asc_get_phy_buf_addr(174080)),
+                                     b_mx4, t_beg);
+        }
+        if (my_tiles > 1u) {
+            aic_load_mx4_tile_packed(reinterpret_cast<__cbuf__ uint8_t*>(asc_get_phy_buf_addr(348160)),
+                                     b_mx4, t_beg + 1u);
+        }
+    }
+
+    uint32_t cur_epoch = 0u, sticky_status = 0u;
+    if ASC_IS_AIV {
+        const unsigned qid = (sub == 0u) ? blk : (((blk & 3u) == 0u) ? (32u + (blk >> 2)) : 64u);
+        __ubuf__ uint8_t* ub = reinterpret_cast<__ubuf__ uint8_t*>(asc_get_phy_buf_addr(0));
+        if (qid < 40u) {
+            const unsigned col = qid * 128u;
+            __gm__ bfloat16_t* h_gm = reinterpret_cast<__gm__ bfloat16_t*>(h_u8);
+            __ubuf__ float*      raw_ub   = reinterpret_cast<__ubuf__ float*>(ub);              // [0..32,768)
+            __ubuf__ float*      ssq_out  = reinterpret_cast<__ubuf__ float*>(ub + 32768u);     // [32,768..34,816)
+            __ubuf__ float*      pre_ub   = reinterpret_cast<__ubuf__ float*>(ub + 34816u);     // [34,816..35,840)
+            __ubuf__ uint8_t*    norm_ub  = ub + 35840u;                                        // [35,840..36,352)
+            __ubuf__ bfloat16_t* h_chunk0 = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 36864u);// [36,864..53,248)
+            __ubuf__ bfloat16_t* h_chunk1 = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 53248u);// [53,248..69,632)
+
+            const unsigned p_words = (T * 4u + 7u) & ~7u;
+            asc_copy_gm2ub_align(pre_ub, pre_gm, p_words * sizeof(float));
+            if (norm_is_bf16) {
+                asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ bfloat16_t*>(norm_ub),
+                                     reinterpret_cast<__gm__ bfloat16_t*>(norm_u8) + col,
+                                     128u * sizeof(bfloat16_t));
+            } else {
+                asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ float*>(norm_ub),
+                                     reinterpret_cast<__gm__ float*>(norm_u8) + col,
+                                     128u * sizeof(float));
+            }
+
+            auto issue_h = [&](unsigned mt_i) __aicore__ {
+                const unsigned b0_i = mt_i * 16u;
+                const unsigned rows_i = ((T - b0_i) < 16u) ? (T - b0_i) : 16u;
+                const unsigned sl = mt_i & 1u;
+                const event_t ev = sl ? EVENT_ID1 : EVENT_ID0;
+                asc_copy_gm2ub_align(sl ? h_chunk1 : h_chunk0,
+                                     h_gm + static_cast<uint64_t>(b0_i) * 4u * 5120u + col,
+                                     rows_i * 4u, 128u * sizeof(bfloat16_t), 0, 0, false,
+                                     asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
+                                     5120u * sizeof(bfloat16_t), 128u * sizeof(bfloat16_t));
+                asc_sync_notify(PIPE_MTE2, PIPE_V, ev);
+            };
+            issue_h(0u);
+            for (unsigned mt = 0u; mt < m_tiles; ++mt) {
+                if (mt + 1u < m_tiles) {
+                    const unsigned nxt = mt + 1u;
+                    const event_t nev = (nxt & 1u) ? EVENT_ID1 : EVENT_ID0;
+                    if (nxt >= 2u) asc_sync_wait(PIPE_V, PIPE_MTE2, nev);
+                    issue_h(nxt);
+                }
+                const unsigned b0 = mt * 16u;
+                const unsigned rows_mt = ((T - b0) < 16u) ? (T - b0) : 16u;
+                const unsigned sl = mt & 1u;
+                const event_t ev = sl ? EVENT_ID1 : EVENT_ID0;
+                asc_sync_wait(PIPE_MTE2, PIPE_V, ev);
+                dsv41::vf_mx4_mb_head_stage1_tile(raw_ub + b0 * 128u, ssq_out + b0 * 8u,
+                                               sl ? h_chunk1 : h_chunk0, pre_ub, b0, rows_mt);
+                if (mt + 2u < m_tiles) asc_sync_notify(PIPE_V, PIPE_MTE2, ev);
+            }
+            EPI_FENCE(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            asc_copy_ub2gm_align(tmp_ssq + qid * 8u, ssq_out, T, 8u * sizeof(float),
+                                 asc_store_l2_cache_mode::NORMAL_LAST_VICTIM,
+                                 40u * 8u * sizeof(float), 8u * sizeof(float));
+        }
+        asc_sync_inter_arrive(PIPE_MTE3, kSyncTailAivInter);
+        if (qid < 40u) {
+            asc_sync_inter_wait(PIPE_MTE2, kSyncTailAivInter);
+            const unsigned col = qid * 128u;
+            const unsigned step_k = qid >> 2;
+            const unsigned q_sub = qid & 3u;
+            __ubuf__ float*      raw_ub      = reinterpret_cast<__ubuf__ float*>(ub);              // STILL RESIDENT!
+            __ubuf__ uint8_t*    norm_ub     = ub + 35840u;                                        // STILL RESIDENT!
+            __ubuf__ float*      ssq_mt      = reinterpret_cast<__ubuf__ float*>(ub + 36864u);     // [36,864..57,344)
+            __ubuf__ float*      x_tile_f32  = reinterpret_cast<__ubuf__ float*>(ub + 57344u);     // [57,344..65,536)
+            __ubuf__ bfloat16_t* x_tile_bf16 = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 65536u);// [65,536..69,632)
+            __ubuf__ uint8_t*    code_1024   = ub + 69632u;                                        // [69,632..70,656)
+            __ubuf__ uint8_t*    sa_64       = ub + 70656u;                                        // [70,656..70,720)
+
+            for (unsigned mt = 0u; mt < m_tiles; ++mt) {
+                const unsigned b0 = mt * 16u;
+                const unsigned rows_mt = ((T - b0) < 16u) ? (T - b0) : 16u;
+                if (mt > 0u) asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID2);
+                asc_copy_gm2ub_align(ssq_mt, tmp_ssq + static_cast<uint64_t>(b0) * 320u,
+                                     rows_mt * 320u * sizeof(float));
+                EPI_FENCE(PIPE_MTE2, PIPE_V, EVENT_ID0);
+                if (mt > 0u) asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID1);
+                dsv41::vf_mx4_mb_head_stage2_tile<true>(x_tile_f32, x_tile_bf16, raw_ub + b0 * 128u,
+                                               ssq_mt, norm_ub, rows_mt, eps, norm_is_bf16);
+                if (mt + 1u < m_tiles) asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID2);
+                vf_mx4_encode_128_nz_tile(code_1024, sa_64, x_tile_f32, static_cast<uint16_t>(rows_mt));
+                EPI_FENCE(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                asc_copy_ub2gm_align(a_mx4 + static_cast<uint64_t>(mt) * 40960u + step_k * 4096u + q_sub * 1024u,
+                                     code_1024, 1024u);
+                asc_copy_ub2gm_align(sa_mx4 + static_cast<uint64_t>(mt) * 2560u + step_k * 256u + q_sub * 64u,
+                                     sa_64, 64u);
+                if (do_rescore) {
+                    asc_copy_ub2gm_align(x_norm_bf16 + static_cast<uint64_t>(b0) * 5120u + col,
+                                         x_tile_bf16, rows_mt, 128u * sizeof(bfloat16_t),
+                                         asc_store_l2_cache_mode::NORMAL_LAST_VICTIM,
+                                         5120u * sizeof(bfloat16_t), 128u * sizeof(bfloat16_t));
+                }
+                if (opt_out_head_gm != nullptr) {
+                    asc_copy_ub2gm_align(opt_out_head_gm + static_cast<uint64_t>(b0) * 5120u + col,
+                                         x_tile_f32, rows_mt, 128u * sizeof(float),
+                                         asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                                         5120u * sizeof(float), 128u * sizeof(float));
+                }
+                if (mt + 1u < m_tiles) asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID1);
+            }
+            // Immediately release AIC Stage 1 BEFORE AIV-only inter 15!
+            asc_sync_intra_arrive(PIPE_MTE3, kSyncTailSt0Intra);
+        } else {
+            asc_sync_inter_wait(PIPE_S, kSyncTailAivInter);
+        }
+
+        // During 32-AIC Stage 1 (~23 us):
+        // 1) Active rescore AIVs preload ALL steps of x_norm_bf16[r_res] (<= 80 KiB) into UB[114,688..196,608)!
+        // 2) pid==0 pre-reads MTE self, anchors, zeroes pad rows, stages x_bf16[0] and signals AIC intra 10!
+        if (do_rescore) {
+            asc_sync_inter_arrive(PIPE_MTE3, 15);
+            asc_sync_inter_wait(PIPE_MTE2, 15);
+            if (pid < active_aivs) {
+                const unsigned r_res = pid / splits;
+                __ubuf__ bfloat16_t* x_norm_ub = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 114688u);
+                asc_copy_gm2ub_align(x_norm_ub,
+                                     x_norm_bf16 + static_cast<uint64_t>(r_res * steps) * 5120u,
+                                     steps * 5120u * sizeof(bfloat16_t));
+            }
+        }
+
+        if (pid == 0u) {
+            // Stage 0 vf_mx4_mb_head_stage2_tile reads raw_ub (ub[0..T*512)) on PIPE_V with only a
+            // PIPE_V->PIPE_MTE3 fence; drain PIPE_V before PIPE_S zeroes ub[256..768) or PIPE_MTE2
+            // stages Markov embeds into ub[1024..), avoiding WAR corruption on token 0/1 (r=0, st=0/1)!
+            EPI_FENCE(PIPE_V, PIPE_S, EVENT_ID2);
+            EPI_FENCE(PIPE_V, PIPE_MTE2, EVENT_ID2);
+            if constexpr (WithComm) {
+                if (w0 != nullptr) {
+                    if (do_rescore) asc_sync_pipe(PIPE_MTE2);
+                    __ubuf__ uint32_t* seen_init = reinterpret_cast<__ubuf__ uint32_t*>(ub); // [0..32)
+                    const uint64_t saved_ctrl = asc_get_ctrl();
+                    asc_set_ctrl(saved_ctrl & ~(1ULL << 49));
+                    asc_copy_gm2ub_align(seen_init, wins[rank] + rank * kSlotWords, 32u);
+                    EPI_FENCE(PIPE_MTE2, PIPE_S, EVENT_ID3);
+                    cur_epoch = seen_init[0];
+                    sticky_status = seen_init[1];
+                    asc_set_ctrl(saved_ctrl);
+                }
+            }
+            const uint64_t anchor_stride = ((flags & MX4_FLAG_ANCHOR_STRIDE_STEPS) != 0u)
+                ? static_cast<uint64_t>(steps)
+                : 1ull;
+            const bool anchor_is_i32 = (flags & MX4_FLAG_ANCHOR_I32) != 0u;
+            const uint64_t anchor_bytes =
+                static_cast<uint64_t>(bs) * anchor_stride * (anchor_is_i32 ? sizeof(int32_t) : sizeof(int64_t));
+            dcci_no_dsb(anchor_gm, anchor_bytes);
+            if (proposed_gm != nullptr) dcci_no_dsb(proposed_gm, static_cast<uint64_t>(bs * steps) * sizeof(int64_t));
+            if (opt_block_gm != nullptr) dcci_no_dsb(opt_block_gm, static_cast<uint64_t>(bs * (1u + steps)) * sizeof(int64_t));
+            if (opt_out_pairs_gm != nullptr) dcci_no_dsb(opt_out_pairs_gm, static_cast<uint64_t>(bs * steps) * 2u * sizeof(float));
+            asc_sync_data_barrier(mem_dsb_t::DSB_DDR);
+            __ubuf__ uint32_t* zero512 = reinterpret_cast<__ubuf__ uint32_t*>(ub + 256u); // [256..768)
+            for (unsigned z = 0u; z < 128u; ++z) zero512[z] = 0u;
+            EPI_FENCE(PIPE_S, PIPE_MTE3, EVENT_ID0);
+            for (unsigned b = 0u; b < 2u; ++b) {
+                for (unsigned r = bs; r < 16u; ++r) {
+                    asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint32_t*>(x_bf16_base + (b * 16u + r) * 256u),
+                                         zero512, 512u);
+                }
+            }
+            EPI_FENCE(PIPE_MTE3, PIPE_S, EVENT_ID0);
+            int64_t anc_toks[8];
+            for (unsigned r = 0u; r < bs; ++r) {
+                anc_toks[r] = anchor_is_i32
+                    ? static_cast<int64_t>(*reinterpret_cast<__gm__ volatile int32_t*>(
+                          reinterpret_cast<__gm__ uint8_t*>(anchor_gm)
+                          + static_cast<uint64_t>(r) * anchor_stride * sizeof(int32_t)))
+                    : *reinterpret_cast<__gm__ volatile int64_t*>(anchor_gm + static_cast<uint64_t>(r) * anchor_stride);
+                if (opt_block_gm != nullptr) {
+                    opt_block_gm[r * (1u + steps)] = anc_toks[r];
+                }
+            }
+            epi_markov_stage_x_bf16_batch(anc_toks, bs, markov_embed_u8, x_bf16_base, embed_is_fp32, ub + 1024u);
+            if (fast_markov_preload) {
+                asc_sync_intra_arrive(PIPE_MTE3, 10);
+            } else {
+                EPI_FENCE(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+            }
+        }
+    }
+
+    // =========================================================================
+    // Stage 1: 32 AICs stream remaining MXFP4 + overlap-preload 256 KiB markov_head_bf16!
+    // =========================================================================
+    if ASC_IS_AIC {
+        aic_mx4_stream_d5120_draft_mb(
+            a_mx4, sa_mx4, b_mx4, logits_bf16_gm, opt_out_logits_gm, head_bf16,
+            blk, T, m_tiles, N, t_beg, my_tiles, fast_markov_preload);
+        if (fast_markov_preload) {
+            EPI_FENCE(PIPE_MTE1, PIPE_MTE2, EVENT_ID0); // Stage 1 x_all reads done before Stage 3 x_l1 write
+            EPI_FENCE(PIPE_MTE2, PIPE_MTE1, EVENT_ID2); // w_bank0/w_bank1 ready in L1
+            EPI_FENCE(PIPE_M, PIPE_MTE1, EVENT_ID2);    // Stage 1 L0A/L0B reads done before Stage 3 L0B load
+            if (blk == 0u) {
+                asc_sync_intra_wait(PIPE_FIX, 10);
+            }
+            asc_sync_inter_arrive(PIPE_FIX, 7);
+            asc_sync_inter_wait(PIPE_FIX, 7);
+            asc_sync_intra_arrive(PIPE_FIX, kSyncTailSt1ToSt3);
+            asc_sync_intra_arrive(PIPE_FIX, static_cast<uint16_t>(kSyncTailSt1ToSt3 + 16u));
+            EPI_FENCE(PIPE_FIX, PIPE_MTE2, EVENT_ID3);
+            EPI_FENCE(PIPE_FIX, PIPE_M, EVENT_ID1);     // Stage 1 L0C2GM done before Stage 3 L0C write
+        }
+    }
+
+    // Stage 1 -> Stage 3 Transition (zero-rendezvous on real N >= 4033; safe fallback for tiny N!)
+    if (!fast_markov_preload) {
+        epilogue_rendezvous();
+        if ASC_IS_AIC {
+            __cbuf__ bfloat16_t* w_l1 = reinterpret_cast<__cbuf__ bfloat16_t*>(asc_get_phy_buf_addr(8192));
+            constexpr uint64_t w_cfg = (64ULL << 32) | 0x10001ULL;
+            asc_set_gm2l1_nz_para(w_cfg);
+            for (unsigned t = 0u; t < 8u; ++t) {
+                asc_copy_gm2l1_nd2nz(w_l1 + t * (64u * 256u),
+                                     head_bf16 + (blk * 512u + t * 64u) * 256u,
+                                     256u * sizeof(bfloat16_t),
+                                     asc_load_l2_cache_mode::NOTALLOC_KEEP, 64u, 256u, 0, false);
+            }
+        }
+        if ASC_IS_AIV {
+            const unsigned base_r = pid * 256u;
+            const unsigned valid_n = (base_r >= N) ? 0u : ((base_r + 256u <= N) ? 256u : (N - base_r));
+            __ubuf__ bfloat16_t* rows_bf16_ub = reinterpret_cast<__ubuf__ bfloat16_t*>(asc_get_phy_buf_addr(81920));
+            if (valid_n > 0u) {
+                asc_copy_gm2ub_align(rows_bf16_ub, logits_bf16_gm + base_r, T, valid_n * sizeof(bfloat16_t), 0, 0, false,
+                                     asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
+                                     N * sizeof(bfloat16_t), 256u * sizeof(bfloat16_t));
+            }
+        }
+        epilogue_rendezvous();
+    } else if ASC_IS_AIV {
+        // 64 AIVs load 1.29 MB L2-hot logits_bf16_gm into UB[81,920..114,688) IN PARALLEL WITH Step 0 Markov GEMM!
+        const unsigned base_r = pid * 256u;
+        const unsigned valid_n = (base_r >= N) ? 0u : ((base_r + 256u <= N) ? 256u : (N - base_r));
+        __ubuf__ bfloat16_t* rows_bf16_ub = reinterpret_cast<__ubuf__ bfloat16_t*>(asc_get_phy_buf_addr(81920));
+        asc_sync_intra_wait(PIPE_MTE2, kSyncTailSt1ToSt3);
+        if (valid_n > 0u) {
+            asc_copy_gm2ub_align(rows_bf16_ub, logits_bf16_gm + base_r, T, valid_n * sizeof(bfloat16_t), 0, 0, false,
+                                 asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
+                                 N * sizeof(bfloat16_t), 256u * sizeof(bfloat16_t));
+        }
+    }
+
+    // =========================================================================
+    // Stage 3: `steps` Markov steps (100% L1-resident Cube GEMM + Pure-SIMD Top-2/slice
+    //          + 64-AIV Exact-BF16 Top-K dot rescore + Lane-0 MTE AllGather!)
+    // =========================================================================
+    for (unsigned st = 0u; st < steps; ++st) {
+        const unsigned sb = st & 1u;
+        __gm__ float* cur_scores      = scores_gm + sb * (8u * 16384u);
+        __gm__ float* cur_buf         = buf_gm + sb * (8u * 512u);
+        __gm__ float* cur_rescore     = rescore_gm + sb * (64u * 8u);
+        __gm__ bfloat16_t* cur_x      = x_bf16_base + sb * (16u * 256u);
+        __gm__ bfloat16_t* nxt_x      = x_bf16_base + ((st + 1u) & 1u) * (16u * 256u);
+
+        if ASC_IS_AIC {
+            __cbuf__ bfloat16_t* x_l1  = reinterpret_cast<__cbuf__ bfloat16_t*>(asc_get_phy_buf_addr(0));
+            __cbuf__ bfloat16_t* w_l1  = reinterpret_cast<__cbuf__ bfloat16_t*>(asc_get_phy_buf_addr(8192));
+            __cbuf__ bfloat16_t* t0_l1 = reinterpret_cast<__cbuf__ bfloat16_t*>(asc_get_phy_buf_addr(174080));
+            __cbuf__ bfloat16_t* t1_l1 = reinterpret_cast<__cbuf__ bfloat16_t*>(asc_get_phy_buf_addr(348160));
+            const unsigned mt_m2 = (my_tiles >= 2u) ? (my_tiles - 2u) : 0u;
+            const unsigned mt_m1 = (my_tiles >= 1u) ? (my_tiles - 1u) : 0u;
+            __cbuf__ bfloat16_t* w_bank0 = ((mt_m2 & 1u) != 0u) ? t1_l1 : t0_l1;
+            __cbuf__ bfloat16_t* w_bank1 = ((mt_m1 & 1u) != 0u) ? t1_l1 : t0_l1;
+            auto get_w = [&](unsigned t_i) __aicore__ -> __cbuf__ bfloat16_t* {
+                if (!fast_markov_preload) return w_l1 + t_i * (64u * 256u);
+                return (t_i < 5u) ? (w_bank0 + t_i * (64u * 256u)) : (w_bank1 + (t_i - 5u) * (64u * 256u));
+            };
+
+            __ca__ bfloat16_t* lhs0 = reinterpret_cast<__ca__ bfloat16_t*>(asc_get_phy_buf_addr(0));
+            __cb__ bfloat16_t* rhs0 = reinterpret_cast<__cb__ bfloat16_t*>(asc_get_phy_buf_addr(0));
+            __cb__ bfloat16_t* rhs1 = rhs0 + 64u * 256u;
+            __cc__ float* acc0 = reinterpret_cast<__cc__ float*>(asc_get_phy_buf_addr(0));
+
+            if (st > 0u) {
+                EPI_FENCE(PIPE_M, PIPE_MTE1, EVENT_ID2);
+            }
+            asc_copy_l12l0b(rhs0, get_w(0u), 0, 0, 4, 16, 4, 4);
+            asc_copy_l12l0b(rhs1, get_w(1u), 0, 0, 4, 16, 4, 4);
+
+            if (st > 0u) {
+                const unsigned prev_sb = (st - 1u) & 1u;
+                if (blk == 0u) {
+                    asc_sync_intra_wait(PIPE_FIX, 8u + prev_sb);
+                }
+                asc_sync_inter_arrive(PIPE_FIX, 9u + prev_sb);
+                asc_sync_inter_wait(PIPE_MTE2, 9u + prev_sb);
+                EPI_FENCE(PIPE_FIX, PIPE_M, EVENT_ID4);
+            }
+
+            constexpr uint64_t x_cfg = (16ULL << 32) | 0x10001ULL;
+            asc_set_gm2l1_nz_para(x_cfg);
+            asc_copy_gm2l1_nd2nz(x_l1, cur_x, 256u * sizeof(bfloat16_t),
+                                 asc_load_l2_cache_mode::NORMAL_LAST_VICTIM, 16u, 256u, 0, false);
+            EPI_FENCE(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+            asc_copy_l12l0a(lhs0, x_l1, 0, 0, 1, 16, 1, 1);
+
+            for (unsigned t = 0u; t < 8u; ++t) {
+                const unsigned sl = t & 1u;
+                const event_t ev = sl ? EVENT_ID1 : EVENT_ID0;
+                __cb__ bfloat16_t* rhs = sl ? rhs1 : rhs0;
+                __cc__ float* acc = acc0 + t * 1024u;
+                if (t >= 2u) {
+                    asc_sync_wait(PIPE_M, PIPE_MTE1, ev);
+                    asc_copy_l12l0b(rhs, get_w(t), 0, 0, 4, 16, 4, 4);
+                }
+                EPI_FENCE(PIPE_MTE1, PIPE_M, ev);
+                // All 8 acc0 + t*1024u are disjoint with init=true -> ZERO intra-step PIPE_M drains!
+                asc_mmad(acc, lhs0, rhs, 16, 256, 64, asc_unit_flag_mode::DISABLE, false, false, true);
+                if (t + 2u < 8u) asc_sync_notify(PIPE_M, PIPE_MTE1, ev);
+
+                if (t == 3u) {
+                    EPI_FENCE(PIPE_M, PIPE_FIX, EVENT_ID0);
+                    asc_set_l0c_copy_nz_para(1, 0, 0);
+                    asc_copy_l0c2gm(cur_scores + blk * 512u, acc0, 256, bs, 16384, 16,
+                                    asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, asc_unit_flag_mode::DISABLE,
+                                    asc_quant_mode::NoQuant, asc_relu_pre_mode::NONE, false, true, false, false);
+                    asc_sync_intra_arrive(PIPE_FIX, 2u + sb);
+                }
+            }
+            EPI_FENCE(PIPE_M, PIPE_FIX, EVENT_ID1);
+            asc_set_l0c_copy_nz_para(1, 0, 0);
+            asc_copy_l0c2gm(cur_scores + blk * 512u + 256u, acc0 + 4096u, 256, bs, 16384, 16,
+                            asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, asc_unit_flag_mode::DISABLE,
+                            asc_quant_mode::NoQuant, asc_relu_pre_mode::NONE, false, true, false, false);
+            asc_sync_intra_arrive(PIPE_FIX, 18u + sb);
+        }
+
+        if ASC_IS_AIV {
+            const unsigned base_r = pid * 256u;
+            const unsigned valid_n = (base_r >= N) ? 0u : ((base_r + 256u <= N) ? 256u : (N - base_r));
+            __ubuf__ uint8_t* ub = reinterpret_cast<__ubuf__ uint8_t*>(asc_get_phy_buf_addr(0));
+            __ubuf__ float*      sc_ub        = reinterpret_cast<__ubuf__ float*>(ub);             // [0..8,192)
+            __ubuf__ float*      out_ub       = reinterpret_cast<__ubuf__ float*>(ub + 8192u);     // [8,192..8,448)
+            __ubuf__ bfloat16_t* rows_bf16_ub = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 81920u);// [81,920..114,688)
+            __ubuf__ bfloat16_t* x_norm_ub    = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 114688u);//[114,688..196,608)
+
+            asc_sync_intra_wait(PIPE_MTE2, 2u + sb);
+
+            // Sub-step 3A: Coarse Markov + MX4 Top-2/slice across all 64 AIVs
+            if (valid_n == 256u || valid_n == 32u) {
+                asc_copy_gm2ub_align(sc_ub, cur_scores + base_r, bs, valid_n * sizeof(float), 0, 0, false,
+                                     asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
+                                     16384u * sizeof(float), 256u * sizeof(float));
+                EPI_FENCE(PIPE_MTE2, PIPE_V, EVENT_ID0);
+                for (unsigned r = 0u; r < bs; ++r) {
+                    epi_markov_add_bf16_top2_vf(
+                        out_ub + r * 8u, sc_ub + r * 256u,
+                        rows_bf16_ub + (r * steps + st) * 256u,
+                        static_cast<int32_t>(base_r), static_cast<int32_t>(N),
+                        (valid_n == 256u) ? 1u : 0u);
+                }
+                EPI_FENCE(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            } else if (valid_n == 0u) {
+                EPI_FENCE(PIPE_MTE2, PIPE_S, EVENT_ID0);
+                __ubuf__ int32_t* out_i = reinterpret_cast<__ubuf__ int32_t*>(out_ub);
+                for (unsigned r = 0u; r < bs; ++r) {
+                    const unsigned o = r * 8u;
+                    out_ub[o + 0u] = -__builtin_inff();
+                    out_ub[o + 1u] = -__builtin_inff();
+                    out_ub[o + 2u] = 0.0f;
+                    out_ub[o + 3u] = 0.0f;
+                    out_i[o + 4u]  = static_cast<int32_t>(N);
+                    out_i[o + 5u]  = static_cast<int32_t>(N);
+                    out_i[o + 6u]  = static_cast<int32_t>(N);
+                    out_i[o + 7u]  = 0;
+                }
+                EPI_FENCE(PIPE_S, PIPE_MTE3, EVENT_ID0);
+            } else {
+                asc_copy_gm2ub_align(sc_ub, cur_scores + base_r, bs, valid_n * sizeof(float), 0, 0, false,
+                                     asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
+                                     16384u * sizeof(float), 256u * sizeof(float));
+                EPI_FENCE(PIPE_MTE2, PIPE_S, EVENT_ID0);
+                __ubuf__ int32_t* out_i = reinterpret_cast<__ubuf__ int32_t*>(out_ub);
+                for (unsigned r = 0u; r < bs; ++r) {
+                    float v0 = -__builtin_inff(), v1 = -__builtin_inff();
+                    float m0 = 0.0f, m1 = 0.0f;
+                    int32_t i0 = static_cast<int32_t>(N), i1 = static_cast<int32_t>(N);
+                    int32_t nan_idx = static_cast<int32_t>(N);
+                    __ubuf__ float* sc_r = sc_ub + r * 256u;
+                    __ubuf__ uint16_t* row_u16 = reinterpret_cast<__ubuf__ uint16_t*>(rows_bf16_ub + (r * steps + st) * 256u);
+                    for (unsigned j = 0u; j < valid_n; ++j) {
+                        union { uint32_t u; float f; } bf;
+                        bf.u = static_cast<uint32_t>(row_u16[j]) << 16;
+                        const float mk = sc_r[j];
+                        const float raw = mk + bf.f;
+                        const int32_t idx = static_cast<int32_t>(base_r + j);
+                        float v = raw;
+                        if (raw != raw) {
+                            if (idx < nan_idx) nan_idx = idx;
+                            v = __builtin_inff();
+                        }
+                        if (i0 == static_cast<int32_t>(N) || v > v0 || (v == v0 && idx < i0)) {
+                            v1 = v0; m1 = m0; i1 = i0;
+                            v0 = v;  m0 = mk; i0 = idx;
+                        } else if (i1 == static_cast<int32_t>(N) || v > v1 || (v == v1 && idx < i1)) {
+                            v1 = v;  m1 = mk; i1 = idx;
+                        }
+                    }
+                    const unsigned o = r * 8u;
+                    out_ub[o + 0u] = v0;
+                    out_ub[o + 1u] = v1;
+                    out_ub[o + 2u] = m0;
+                    out_ub[o + 3u] = m1;
+                    out_i[o + 4u]  = i0;
+                    out_i[o + 5u]  = i1;
+                    out_i[o + 6u]  = nan_idx;
+                    out_i[o + 7u]  = 0;
+                }
+                EPI_FENCE(PIPE_S, PIPE_MTE3, EVENT_ID0);
+            }
+            asc_copy_ub2gm_align(cur_buf + pid * 8u, out_ub, bs, 8u * sizeof(float),
+                                 asc_store_l2_cache_mode::NORMAL_LAST_VICTIM,
+                                 64u * 8u * sizeof(float), 8u * sizeof(float));
+
+            asc_sync_inter_arrive(PIPE_MTE3, kSyncTailAivInter);
+            asc_sync_inter_wait(PIPE_MTE2, kSyncTailAivInter);
+
+            // Sub-step 3B: 64-AIV Exact-BF16 Top-K (8 or 16) Dot Re-Score (when w_bf16 != nullptr)
+            if (do_rescore) {
+                if (pid < active_aivs) {
+                    const unsigned r_res = pid / splits;
+                    const unsigned s_res = pid - r_res * splits;
+                    const unsigned r_beg = s_res * cands_per_aiv;
+
+                    __ubuf__ float*      cur_buf_ub = reinterpret_cast<__ubuf__ float*>(ub);             // [0..2,048)
+                    __ubuf__ int32_t*    top_idx_ub = reinterpret_cast<__ubuf__ int32_t*>(ub + 2048u);   // [2,048..2,304)
+                    __ubuf__ float*      top_mk_ub  = reinterpret_cast<__ubuf__ float*>(ub + 2304u);     // [2,304..2,560)
+                    __ubuf__ bfloat16_t* w_ub0      = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 4096u);// [4,096..14,336)
+                    __ubuf__ bfloat16_t* w_ub1      = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 14336u);//[14,336..24,576)
+                    __ubuf__ float*      dot_ub     = reinterpret_cast<__ubuf__ float*>(ub + 24576u);    // [24,576..24,608)
+                    __ubuf__ float*      res_out_ub = reinterpret_cast<__ubuf__ float*>(ub + 24832u);    // [24,832..24,864)
+
+                    asc_copy_gm2ub_align(cur_buf_ub, cur_buf + r_res * 512u, 64u * 8u * sizeof(float));
+                    EPI_FENCE(PIPE_MTE2, PIPE_V, EVENT_ID0);
+                    vf_pick_topK_from_128(top_idx_ub, top_mk_ub, cur_buf_ub, static_cast<int32_t>(N), K_rescore);
+                    EPI_FENCE(PIPE_V, PIPE_S, EVENT_ID0);
+
+                    unsigned valid_k = 0u;
+                    for (unsigned k = 0u; k < cands_per_aiv; ++k) {
+                        const int32_t idx = top_idx_ub[r_beg + k];
+                        if (idx >= 0 && idx < static_cast<int32_t>(N)) {
+                            top_idx_ub[16u + valid_k] = idx;
+                            top_mk_ub[16u + valid_k]  = top_mk_ub[r_beg + k];
+                            ++valid_k;
+                        }
+                    }
+
+                    float my_best_v = -__builtin_inff();
+                    int32_t my_best_i = static_cast<int32_t>(N);
+                    __ubuf__ bfloat16_t* x_row_ub = x_norm_ub + st * 5120u;
+
+                    if (valid_k > 0u) {
+                        auto issue_w = [&](unsigned ki) __aicore__ {
+                            const int32_t ridx = top_idx_ub[16u + ki];
+                            const unsigned sl = ki & 1u;
+                            const event_t ev = sl ? EVENT_ID3 : EVENT_ID2;
+                            asc_copy_gm2ub_align(sl ? w_ub1 : w_ub0,
+                                                 w_bf16 + static_cast<uint64_t>(ridx) * 5120u,
+                                                 5120u * sizeof(bfloat16_t));
+                            asc_sync_notify(PIPE_MTE2, PIPE_V, ev);
+                        };
+                        issue_w(0u);
+                        for (unsigned k = 0u; k < valid_k; ++k) {
+                            if (k + 1u < valid_k) {
+                                const unsigned nxt = k + 1u;
+                                const event_t nev = (nxt & 1u) ? EVENT_ID3 : EVENT_ID2;
+                                if (nxt >= 2u) asc_sync_wait(PIPE_V, PIPE_MTE2, nev);
+                                issue_w(nxt);
+                            }
+                            const int32_t ridx = top_idx_ub[16u + k];
+                            const float exact_mk = top_mk_ub[16u + k];
+                            const unsigned sl = k & 1u;
+                            const event_t ev = sl ? EVENT_ID3 : EVENT_ID2;
+                            asc_sync_wait(PIPE_MTE2, PIPE_V, ev);
+                            dsv41::vf_dot_bf16_bf16_5120(x_row_ub, sl ? w_ub1 : w_ub0, dot_ub + sl * 8u);
+                            if (k + 2u < valid_k) asc_sync_notify(PIPE_V, PIPE_MTE2, ev);
+                            EPI_FENCE(PIPE_V, PIPE_S, EVENT_ID0);
+                            const float v = dot_ub[sl * 8u] + exact_mk;
+                            if (v != v) {
+                                if (my_best_v == my_best_v || ridx < my_best_i) {
+                                    my_best_v = v;
+                                    my_best_i = ridx;
+                                }
+                            } else if (my_best_v == my_best_v) {
+                                if (my_best_i == static_cast<int32_t>(N) || v > my_best_v || (v == my_best_v && ridx < my_best_i)) {
+                                    my_best_v = v;
+                                    my_best_i = ridx;
+                                }
+                            }
+                        }
+                    }
+
+                    __ubuf__ int32_t* res_out_i = reinterpret_cast<__ubuf__ int32_t*>(res_out_ub);
+                    res_out_ub[0] = my_best_v;
+                    res_out_i[1]  = my_best_i;
+                    for (unsigned j = 2u; j < 8u; ++j) res_out_i[j] = 0;
+                    EPI_FENCE(PIPE_S, PIPE_MTE3, EVENT_ID0);
+                    asc_copy_ub2gm_align(cur_rescore + pid * 8u, res_out_ub, 32u);
+                }
+
+                asc_sync_inter_arrive(PIPE_MTE3, 15);
+                asc_sync_inter_wait(PIPE_MTE2, 15);
+            }
+
+            // Sub-step 3C: pid == 0 reduces exact (or coarse) winners -> Lane-0 MTE AllGather -> proposed / block / nxt_x!
+            if (pid == 0u) {
+                __ubuf__ float*   all_buf   = reinterpret_cast<__ubuf__ float*>(ub);         // [0..16,384)
+                __ubuf__ int32_t* all_buf_i = reinterpret_cast<__ubuf__ int32_t*>(all_buf);
+                __ubuf__ float*   pairs_ub  = reinterpret_cast<__ubuf__ float*>(ub + 16640u);// [16,640..16,896)
+                __ubuf__ uint8_t* mte_scr   = ub + 17408u;                                   // [17,408..25,600)
+                __ubuf__ uint8_t* stage_scr = ub + 25600u;                                   // [25,600..37,888)
+
+                int64_t chosen_reg[8];
+                if (do_rescore) {
+                    asc_copy_gm2ub_align(all_buf, cur_rescore, active_aivs * 32u);
+                    EPI_FENCE(PIPE_MTE2, PIPE_S, EVENT_ID0);
+                    for (unsigned r = 0u; r < bs; ++r) {
+                        float bv = -__builtin_inff();
+                        int32_t bi = static_cast<int32_t>(N);
+                        for (unsigned s = 0u; s < splits; ++s) {
+                            const unsigned slot = (r * splits + s) * 8u;
+                            const float v = all_buf[slot];
+                            const int32_t idx = all_buf_i[slot + 1u];
+                            if (idx < 0 || idx >= static_cast<int32_t>(N)) continue;
+                            if (v != v) {
+                                if (bv == bv || idx < bi) { bv = v; bi = idx; }
+                            } else if (bv == bv) {
+                                if (bi == static_cast<int32_t>(N) || v > bv || (v == bv && idx < bi)) {
+                                    bv = v;
+                                    bi = idx;
+                                }
+                            }
+                        }
+                        const int32_t loc = (bi < static_cast<int32_t>(N)) ? bi : 0;
+                        const int64_t gid = static_cast<int64_t>(offset) + static_cast<int64_t>(loc);
+                        pairs_ub[r * 2u + 0u] = bv;
+                        pairs_ub[r * 2u + 1u] = static_cast<float>(gid);
+                        chosen_reg[r] = gid;
+                    }
+                } else {
+                    asc_copy_gm2ub_align(all_buf, cur_buf, bs * 64u * 8u * sizeof(float));
+                    EPI_FENCE(PIPE_MTE2, PIPE_S, EVENT_ID0);
+                    for (unsigned r = 0u; r < bs; ++r) {
+                        float bv = -__builtin_inff();
+                        int32_t bi = static_cast<int32_t>(N);
+                        int32_t min_nan = static_cast<int32_t>(N);
+                        for (unsigned p = 0u; p < 64u; ++p) {
+                            const unsigned slot = (r * 64u + p) * 8u;
+                            const int32_t ni = all_buf_i[slot + 6u];
+                            if (ni >= 0 && ni < min_nan) min_nan = ni;
+                            const int32_t idx = all_buf_i[slot + 4u];
+                            if (idx < 0 || idx >= static_cast<int32_t>(N)) continue;
+                            const float v = all_buf[slot];
+                            if (bi == static_cast<int32_t>(N) || v > bv || (v == bv && idx < bi)) {
+                                bv = v;
+                                bi = idx;
+                            }
+                        }
+                        const bool has_nan = (min_nan < static_cast<int32_t>(N));
+                        const float val = has_nan ? (0.0f / 0.0f) : bv;
+                        const int32_t loc = has_nan ? min_nan : ((bi < static_cast<int32_t>(N)) ? bi : 0);
+                        const int64_t gid = static_cast<int64_t>(offset) + static_cast<int64_t>(loc);
+                        pairs_ub[r * 2u + 0u] = val;
+                        pairs_ub[r * 2u + 1u] = static_cast<float>(gid);
+                        chosen_reg[r] = gid;
+                    }
+                }
+
+                if (opt_out_pairs_gm != nullptr) {
+                    for (unsigned r = 0u; r < bs; ++r) {
+                        opt_out_pairs_gm[(r * steps + st) * 2u + 0u] = pairs_ub[r * 2u + 0u];
+                        opt_out_pairs_gm[(r * steps + st) * 2u + 1u] = pairs_ub[r * 2u + 1u];
+                    }
+                }
+
+                const bool is_last = (st + 1u == steps);
+                if constexpr (WithComm) {
+                    if (w0 != nullptr) {
+                        if (bs == 1u) {
+                            __ubuf__ uint32_t* seen1  = reinterpret_cast<__ubuf__ uint32_t*>(mte_scr);
+                            __ubuf__ uint32_t* stamp1 = seen1 + kTableWords;
+                            chosen_reg[0] = mte_lane0_exchange_pair1_step(
+                                pairs_ub[0], pairs_ub[1], rank, wins, seen1, stamp1,
+                                cur_epoch, sticky_status, is_last);
+                        } else {
+                            mte_lane0_allgather_pairs_pick_fast_step(
+                                pairs_ub, chosen_reg, bs, rank, wins, mte_scr,
+                                cur_epoch, sticky_status, is_last);
+                        }
+                    }
+                }
+
+                for (unsigned r = 0u; r < bs; ++r) {
+                    if (proposed_gm != nullptr) proposed_gm[r * steps + st] = chosen_reg[r];
+                    if (opt_block_gm != nullptr) opt_block_gm[r * (1u + steps) + 1u + st] = chosen_reg[r];
+                }
+                if (!is_last) {
+                    epi_markov_stage_x_bf16_batch(chosen_reg, bs, markov_embed_u8, nxt_x, embed_is_fp32, stage_scr);
+                    asc_sync_intra_arrive(PIPE_MTE3, 8u + sb);
+                } else {
+                    if (proposed_gm != nullptr) dcci_no_dsb(proposed_gm, static_cast<uint64_t>(bs * steps) * sizeof(int64_t));
+                    if (opt_block_gm != nullptr) dcci_no_dsb(opt_block_gm, static_cast<uint64_t>(bs * (1u + steps)) * sizeof(int64_t));
+                    if (opt_out_pairs_gm != nullptr) dcci_no_dsb(opt_out_pairs_gm, static_cast<uint64_t>(bs * steps) * 2u * sizeof(float));
+                    asc_sync_data_barrier(mem_dsb_t::DSB_DDR);
+                }
+            }
+        }
+    }
+    asc_sync_pipe(PIPE_ALL);
+}
+
+} // namespace ag_epilogue
+

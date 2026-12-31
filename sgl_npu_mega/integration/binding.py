@@ -14,6 +14,13 @@ from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
     EAGLEDraftCudaGraphRunner,
 )
 
+try:
+    from sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner import (
+        EAGLEDraftExtendCudaGraphRunner,
+    )
+except ImportError:
+    EAGLEDraftExtendCudaGraphRunner = None
+
 from .env import env_choice, env_int
 from .pd_decode import install_handoff_hook
 from .policy import (
@@ -196,7 +203,7 @@ class Binding:
         """Host SGLang preflight contract alias for ``draft_mode``."""
         return self.draft_mode
 
-    def hit(self, route):
+    def hit(self, route, *, shape=None):
         """Count and log dispatches for one route."""
         counts = self.dispatch_counts
         counts[route] = counts.get(route, 0) + 1
@@ -208,12 +215,21 @@ class Binding:
             )
         if route not in self.hits:
             self.hits.add(route)
-            logger.info(
-                "Ascend MK dispatch=%s N=%s rank=%s",
-                route,
-                self.steps,
-                get_parallel().tp_rank,
-            )
+            if shape is None:
+                logger.info(
+                    "Ascend MK dispatch=%s N=%s rank=%s",
+                    route,
+                    self.steps,
+                    get_parallel().tp_rank,
+                )
+            else:
+                logger.info(
+                    "Ascend MK dispatch=%s shape=%s N=%s rank=%s",
+                    route,
+                    shape,
+                    self.steps,
+                    get_parallel().tp_rank,
+                )
 
     def build(self, model):
         """Build the MegaKernel runtime and verify host weight storage stayed intact."""
@@ -282,19 +298,36 @@ class Binding:
 
     def graph_backend(self, runner, enable_memory_saver):
         """Return a ``MegaGraphBackend`` when this runner and mode are eligible."""
-        expected = (
-            DecodeCudaGraphRunner
-            if self.role == "target"
-            else EAGLEDraftCudaGraphRunner
-        )
-        if not isinstance(runner, expected) or enable_memory_saver:
+        if enable_memory_saver:
             return None
+        factory = getattr(type(self.bridge), "graph_strategy", None)
+        if self.role == "target":
+            if not isinstance(runner, DecodeCudaGraphRunner):
+                return None
+        else:
+            is_eagle_draft = isinstance(runner, EAGLEDraftCudaGraphRunner)
+            is_draft_extend = (
+                EAGLEDraftExtendCudaGraphRunner is not None
+                and isinstance(runner, EAGLEDraftExtendCudaGraphRunner)
+            )
+            # Only model bridges supplying a GraphStrategy (DSV4.1 DSPARK) use a plain
+            # DecodeCudaGraphRunner for draft; exclude EAGLE draft-extend subclasses.
+            is_strategy_draft = (
+                factory is not None
+                and type(runner) is DecodeCudaGraphRunner
+                and not is_draft_extend
+            )
+            if not (is_eagle_draft or is_strategy_draft):
+                return None
         from .graph_backend import MegaGraphBackend
 
-        if self.role == "nextn":
+        strategy = factory(self.bridge, runner, self) if factory is not None else None
+        if self.role == "nextn" and isinstance(runner, EAGLEDraftCudaGraphRunner):
             worker = runner.eagle_worker
             if getattr(worker.draft_runtime, "npu_binding", None) is not self:
                 worker.draft_runtime = self.draft_runtime(worker)
+        if strategy is not None:
+            return MegaGraphBackend(runner, self, strategy=strategy)
         return MegaGraphBackend(runner, self)
 
     def target_route(self, batch, *, generic_ready, short_ready, capture=False):
@@ -402,7 +435,7 @@ def open_role(
     return Binding(
         role,
         configured_draft_mode,
-        cfg.speculative_num_steps,
+        cfg.speculative_num_steps or 0,
         bridge,
         pd_decode=cfg.disaggregation_mode == "decode",
         build_runtime=build_runtime,

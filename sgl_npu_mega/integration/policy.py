@@ -18,9 +18,12 @@ class ModelConstraints:
     """
 
     page_size: int
-    kv_cache_dtype: str
+    kv_cache_dtype: str | tuple[str, ...]
     tp_size: int
     max_window: int | None = None
+    min_spec_steps: int = 2
+    max_spec_steps: int | None = None
+    speculative_algorithms: tuple[str, ...] = ("NEXTN", "EAGLE")
 
 
 def open_native_capture():
@@ -84,7 +87,12 @@ def serving_config_failures(
             f"page_size={page_size}, expected {constraints.page_size}"
         )
     kv_cache_dtype = getattr(args, "kv_cache_dtype", None)
-    if kv_cache_dtype != constraints.kv_cache_dtype:
+    allowed_kv = (
+        constraints.kv_cache_dtype
+        if isinstance(constraints.kv_cache_dtype, tuple)
+        else (constraints.kv_cache_dtype,)
+    )
+    if kv_cache_dtype not in allowed_kv:
         failures.append(
             f"kv_cache_dtype={kv_cache_dtype!r}, expected {constraints.kv_cache_dtype!r}"
         )
@@ -130,12 +138,25 @@ def serving_config_failures(
     topk = getattr(args, "speculative_eagle_topk", None)
     num_steps = getattr(args, "speculative_num_steps", None)
     num_draft_tokens = getattr(args, "speculative_num_draft_tokens", None)
-    if algorithm is not None and not (
+    steps = num_steps or 0
+    draft_tokens = num_draft_tokens or 0
+    eagle_ok = (
         algorithm in ("NEXTN", "EAGLE")
+        and algorithm in constraints.speculative_algorithms
         and topk == 1
-        and (num_steps or 0) > 1
-        and num_draft_tokens == num_steps + 1
-    ):
+        and steps >= constraints.min_spec_steps
+        and (constraints.max_spec_steps is None or steps <= constraints.max_spec_steps)
+        and draft_tokens == steps + 1
+    )
+    dspark_ok = (
+        algorithm == "DSPARK"
+        and algorithm in constraints.speculative_algorithms
+        and topk in (None, 1)
+        and steps >= constraints.min_spec_steps
+        and (constraints.max_spec_steps is None or steps <= constraints.max_spec_steps)
+        and draft_tokens >= 2
+    )
+    if algorithm is not None and not (eagle_ok or dspark_ok):
         failures.append(
             "speculative "
             f"algorithm={algorithm!r} topk={topk} "

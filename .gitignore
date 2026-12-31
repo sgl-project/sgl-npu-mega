@@ -8,6 +8,7 @@ output/
 # CI and local report artifacts
 report/*
 !report/glm53-megakernel-test-report.md
+!report/dsv41-flash-megakernel-test-report.md
 
 # builder tile-graph dump (generated, not source)
 optimized_tile_graph.dot
