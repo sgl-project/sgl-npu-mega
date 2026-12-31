@@ -23,6 +23,9 @@ QUANT_LIGHTNING_INDEXER_DEFAULT_CAND_TOPK_BLOCKS = 2048
 QUANT_LIGHTNING_INDEXER_PARAMS_LEN = 16
 QUANT_LIGHTNING_INDEXER_TP8_PARAMS_LEN = 32
 QUANT_LIGHTNING_INDEXER_DEFAULT_S8_MIN_TILES = 32
+# A5 TP8, six queries per request. Enable S/8 when the longest request exceeds this many 128-key tiles.
+# Columns are compressed keys (L2/8/14) and full keys with candidate blocks (L20).
+_S8_VERIFY_MIN_TILES = {1: (288, 416), 2: (192, 224), 4: (112, 112), 8: (80, 80)}
 # Exact recyclable workspace size matching quant_lightning_indexer_kernel.h (~5.73 MiB).
 QUANT_LIGHTNING_INDEXER_WORKSPACE_BYTES = 6_010_880
 
@@ -55,7 +58,7 @@ def pack_quant_lightning_indexer_params_list(  # pylint: disable=too-many-argume
     use_positions: bool = True,
     tp_rank: int = 0,
     tp_world: int = 1,
-    s8_min_tiles: int = QUANT_LIGHTNING_INDEXER_DEFAULT_S8_MIN_TILES,
+    s8_min_tiles: int | None = None,
     windows: Any = None,
 ) -> list[int]:
     """Build 16-element (or 32-element TP8 S/8) INT32 parameter list for ``dsv41_quant_lightning_indexer``."""
@@ -89,6 +92,18 @@ def pack_quant_lightning_indexer_params_list(  # pylint: disable=too-many-argume
         raise ValueError(f"tp_world={tp_world} must be 1 or 8")
     if not 0 <= tp_rank_i < tp_world_i:
         raise ValueError(f"tp_rank={tp_rank} out of [0, {tp_world_i})")
+    # [12] is the per-request floor. [13] gates the batch, avoiding slow mixed execution near the crossover.
+    batch_min_tiles = 0
+    if s8_min_tiles is None:
+        s8_min_tiles = QUANT_LIGHTNING_INDEXER_DEFAULT_S8_MIN_TILES
+        thresholds = _S8_VERIFY_MIN_TILES.get(int(bs))
+        if (
+            tp_world_i == 8 and thresholds is not None
+            and int(t) == int(bs) * QUANT_LIGHTNING_INDEXER_MAX_Q_PER_REQ
+            and int(topk) == QUANT_LIGHTNING_INDEXER_DEFAULT_TOPK
+            and bool(emit_candidates) == (int(cmp_ratio) == 1)
+        ):
+            batch_min_tiles = thresholds[1 if emit_candidates else 0]
     out = [
         int(t),
         int(bs),
@@ -103,7 +118,7 @@ def pack_quant_lightning_indexer_params_list(  # pylint: disable=too-many-argume
         tp_rank_i,
         tp_world_i,
         int(s8_min_tiles),
-        0, 0, 0,
+        batch_min_tiles, 0, 0,
     ]
     if tp_world_i == 8:
         for u in abi4.norm_windows(windows, required=True):

@@ -127,21 +127,30 @@ __aicore__ inline uint32_t map_phys_page64(
 using dsv41::resolve_req_shards;
 using dsv41::resolve_shard_assignment;
 
+// The largest contiguous shard must fit in u16 without ever using the 0xFFFF sentinel.
+static_assert(((kMaxCandBlocks * kCandBlockSize + 8u * kTileKeys - 1u) /
+               (8u * kTileKeys)) * kTileKeys <= 0xFFFFu);
+
+__aicore__ inline uint32_t s8_tile_begin(uint32_t total_tiles, uint32_t rank) {
+    const uint32_t extra = total_tiles & 7u;
+    return rank * (total_tiles >> 3) + ((rank < extra) ? rank : extra);
+}
+
 // Uniform TP8 S/8 sequence-sharding range computation (identical across AIC, AIV Stage 1/2, and all 8 ranks).
-// Splits `total_tiles` contiguously across 8 ranks when `tp_world == 8 && total_tiles > thresh` and
+// Splits `total_tiles` contiguously across 8 ranks when both the batch and request pass their thresholds and
 // per-rank candidate block count fits inside the 8 KiB sentinel packet (covers up to 147,456 keys).
 __aicore__ inline bool compute_s8_tile_range(
         uint32_t total_tiles, uint32_t emit_candidates,
-        uint32_t tp_rank, uint32_t tp_world, uint32_t s8_min_tiles,
+        uint32_t tp_rank, bool shard_batch, uint32_t s8_min_tiles,
         uint32_t& rank_ti_beg, uint32_t& rank_tiles) {
     const uint32_t thresh = (s8_min_tiles > 0u) ? s8_min_tiles : 32u;
     const uint32_t max_rank_tiles = (total_tiles + 7u) >> 3;
     const bool can_bmax = (emit_candidates == 0u)
         || (max_rank_tiles * 16u <= dsv41_sent::qli_s8::kMaxBmaxPerRank);
-    if (tp_world == 8u && total_tiles > thresh && can_bmax) {
+    if (shard_batch && total_tiles > thresh && can_bmax) {
         const uint32_t r_base = total_tiles >> 3;
         const uint32_t r_rem  = total_tiles & 7u;
-        rank_ti_beg = tp_rank * r_base + ((tp_rank < r_rem) ? tp_rank : r_rem);
+        rank_ti_beg = s8_tile_begin(total_tiles, tp_rank);
         rank_tiles  = r_base + ((tp_rank < r_rem) ? 1u : 0u);
         return true;
     }
@@ -548,13 +557,20 @@ __simd_vf__ inline void vf_fill_iota_or_neg1(__ubuf__ int32_t* dst, uint32_t n_v
     }
 }
 
-// Widen `src_u16[0..count-1]` -> `dst_i32[0..count-1]` (used for candidate block IDs).
-__simd_vf__ inline void vf_widen_u16_to_i32(__ubuf__ int32_t* dst_i32, __ubuf__ uint16_t* src_u16, uint32_t count) {
+// Widen candidate block IDs or restore global key indices from sender-relative offsets.
+template<bool AddBase = false>
+__simd_vf__ inline void vf_widen_u16_to_i32(
+        __ubuf__ int32_t* dst_i32, __ubuf__ uint16_t* src_u16, uint32_t count, uint32_t base = 0u) {
     uint32_t rem = count;
     for (uint32_t i = 0u; i < count; i += 128u) {
         vector_uint16_t v16 = asc_loadalign(src_u16 + i);
         vector_uint32_t lo = asc_unpack_lower(v16);
         vector_uint32_t hi = asc_unpack_upper(v16);
+        if constexpr (AddBase) {
+            vector_bool all = asc_create_mask_b32(PAT_ALL);
+            lo = asc_add_scalar(lo, base, all);
+            hi = asc_add_scalar(hi, base, all);
+        }
         vector_bool m0 = asc_update_mask_b32(rem);
         asc_storealign(dst_i32 + i, reinterpret_cast<vector_int32_t&>(lo), m0);
         if (i + 64u < count) {
@@ -579,39 +595,16 @@ __simd_vf__ inline void vf_gather_u16_by_u16(
     asc_mem_bar(VST_VLD);
 }
 
-// Encode `n_valid <= 512` non-negative int32 indices (< 2^30) into 15-bit-safe u32 words
-// `(u & 0x7FFF) | ((u >> 15) << 16)` (bit 15 = 0 in BOTH u16 halves -> zero false 0xFFFF sentinels!),
-// padding `[n_valid..512)` with `0x7FFE7FFE`. Both `dst_u32` and `src_i32` are 256B-aligned.
-__simd_vf__ inline void vf_encode_15b_u32_512(
-        __ubuf__ uint32_t* dst_u32, __ubuf__ int32_t* src_i32, uint32_t n_valid) {
-    vector_bool m32 = asc_create_mask_b32(PAT_ALL);
-    vector_int32_t ar = asc_arange(int32_t(0));
-    vector_int32_t v_lim = asc_duplicate_scalar(static_cast<int32_t>(n_valid), m32);
-    vector_uint32_t mask15 = asc_duplicate_scalar(0x7FFFu, m32);
-    vector_uint32_t pad = asc_duplicate_scalar(0x7FFE7FFEu, m32);
-    for (uint32_t i = 0u; i < 512u; i += 64u) {
-        vector_uint32_t u = asc_loadalign(reinterpret_cast<__ubuf__ uint32_t*>(src_i32 + i));
-        vector_uint32_t lo = asc_and(u, mask15, m32);
-        vector_uint32_t hi = asc_and(asc_shiftright_scalar(u, 15, m32), mask15, m32);
-        vector_uint32_t enc = asc_or(lo, asc_shiftleft_scalar(hi, 16, m32), m32);
-        vector_int32_t idx = asc_add_scalar(ar, static_cast<int32_t>(i), m32);
-        vector_uint32_t out = asc_select(enc, pad, asc_lt(idx, v_lim, m32));
-        asc_storealign(dst_u32 + i, out, m32);
-    }
-    asc_mem_bar(VST_VLD);
-}
-
-// Decode 512 15-bit-safe u32 words back to exact int32 indices (`256B`-aligned fast path).
-__simd_vf__ inline void vf_decode_15b_u32_512(
-        __ubuf__ int32_t* dst_i32, __ubuf__ uint32_t* src_u32) {
-    vector_bool m32 = asc_create_mask_b32(PAT_ALL);
-    vector_uint32_t mask15 = asc_duplicate_scalar(0x7FFFu, m32);
-    for (uint32_t i = 0u; i < 512u; i += 64u) {
-        vector_uint32_t w = asc_loadalign(src_u32 + i);
-        vector_uint32_t lo = asc_and(w, mask15, m32);
-        vector_uint32_t hi = asc_and(asc_shiftright_scalar(w, 16, m32), mask15, m32);
-        vector_uint32_t dec = asc_or(lo, asc_shiftleft_scalar(hi, 15, m32), m32);
-        asc_storealign(reinterpret_cast<__ubuf__ uint32_t*>(dst_i32 + i), dec, m32);
+// Only write valid offsets. The packet was cleared before packing, including its tail.
+__simd_vf__ inline void vf_pack_s8_offsets(
+        __ubuf__ uint16_t* dst, __ubuf__ int32_t* indices, uint32_t count, uint32_t key_base) {
+    vector_bool all = asc_create_mask_b32(PAT_ALL);
+    vector_int32_t base = asc_duplicate_scalar(static_cast<int32_t>(key_base), all);
+    for (uint32_t i = 0u; i < count; i += 64u) {
+        vector_int32_t rel = asc_sub(asc_loadalign(indices + i), base, all);
+        uint32_t valid = (count - i < 64u) ? (count - i) : 64u;
+        asc_storealign(dst + i, asc_pack_to_low(reinterpret_cast<vector_uint32_t&>(rel)),
+                       asc_update_mask_b16(valid));
     }
     asc_mem_bar(VST_VLD);
 }
@@ -706,6 +699,7 @@ __aicore__ inline void qli_device_body(
     const uint32_t tp_rank          = static_cast<uint32_t>(params_i32_gm[10]);
     const uint32_t tp_world         = static_cast<uint32_t>(params_i32_gm[11]);
     const uint32_t s8_min_tiles     = static_cast<uint32_t>(params_i32_gm[12]);
+    const uint32_t batch_min_tiles  = static_cast<uint32_t>(params_i32_gm[13]);
 
     if (T == 0u || T > kMaxT || bs == 0u || bs > kMaxBs || cmp_ratio == 0u) {
         return;
@@ -742,6 +736,8 @@ __aicore__ inline void qli_device_body(
             t, tr, tb, seqused_q_gm[tb], cmp_ratio, mode_flag, max_cap_clamped, pos_t, seqk_b, res_b);
         if (e > max_eff_all) max_eff_all = e;
     }
+    // Once a long request pays for communication, shard its peers above the original 32-tile floor.
+    const bool shard_batch = tp_world == 8u && max_eff_all > batch_min_tiles * kTileKeys;
     const uint32_t cand_eff_lim = cand_topk_blocks * kCandBlockSize;
     const bool skip_scoring =
         (max_eff_all <= topk) && (emit_candidates == 0u || max_eff_all <= cand_eff_lim);
@@ -776,7 +772,7 @@ __aicore__ inline void qli_device_body(
     const uint32_t total_tiles = (total_pages_b + 1u) >> 1;
     uint32_t rank_ti_beg = 0u, rank_tiles = total_tiles;
     (void)compute_s8_tile_range(
-        total_tiles, emit_candidates, tp_rank, tp_world, s8_min_tiles, rank_ti_beg, rank_tiles);
+        total_tiles, emit_candidates, tp_rank, shard_batch, s8_min_tiles, rank_ti_beg, rank_tiles);
     const uint32_t base_ti = rank_tiles / my_shards;
     const uint32_t rem_ti  = rank_tiles % my_shards;
     const uint32_t ti_beg  = rank_ti_beg + local_s * base_ti + ((local_s < rem_ti) ? local_s : rem_ti);
@@ -1049,6 +1045,7 @@ __aicore__ inline void qli_device_body(
     const uint32_t tp_rank          = static_cast<uint32_t>(params_ub[10]);
     const uint32_t tp_world         = static_cast<uint32_t>(params_ub[11]);
     const uint32_t s8_min_tiles     = static_cast<uint32_t>(params_ub[12]);
+    const uint32_t batch_min_tiles  = static_cast<uint32_t>(params_ub[13]);
 
     if (T == 0u || T > kMaxT || bs == 0u || bs > kMaxBs || cmp_ratio == 0u) {
         return;
@@ -1100,6 +1097,8 @@ __aicore__ inline void qli_device_body(
         const uint32_t e = get_eff(t, tr, tb);
         if (e > max_eff_all) max_eff_all = e;
     }
+    // Once a long request pays for communication, shard its peers above the original 32-tile floor.
+    const bool shard_batch = tp_world == 8u && max_eff_all > batch_min_tiles * kTileKeys;
     const uint32_t cand_eff_lim = cand_topk_blocks * kCandBlockSize;
     const bool skip_scoring =
         (max_eff_all <= topk) && (emit_candidates == 0u || max_eff_all <= cand_eff_lim);
@@ -1159,7 +1158,7 @@ __aicore__ inline void qli_device_body(
     const uint32_t total_tiles = (total_pages_b + 1u) >> 1;
     uint32_t rank_ti_beg = 0u, rank_tiles = total_tiles;
     (void)compute_s8_tile_range(
-        total_tiles, emit_candidates, tp_rank, tp_world, s8_min_tiles, rank_ti_beg, rank_tiles);
+        total_tiles, emit_candidates, tp_rank, shard_batch, s8_min_tiles, rank_ti_beg, rank_tiles);
     const uint32_t base_ti = rank_tiles / my_shards;
     const uint32_t rem_ti  = rank_tiles % my_shards;
     const uint32_t ti_beg  = rank_ti_beg + local_s * base_ti + ((local_s < rem_ti) ? local_s : rem_ti);
@@ -1439,7 +1438,7 @@ __aicore__ inline void qli_device_body(
         const uint32_t req_total_tiles = (req_total_pages + 1u) >> 1;
         uint32_t my_rank_ti_beg = 0u, my_rank_tiles = req_total_tiles;
         const bool req_use_s8 = compute_s8_tile_range(
-            req_total_tiles, emit_candidates, tp_rank, tp_world, s8_min_tiles,
+            req_total_tiles, emit_candidates, tp_rank, shard_batch, s8_min_tiles,
             my_rank_ti_beg, my_rank_tiles);
         const bool need_bmax_comm = req_use_s8 && (emit_candidates != 0u) && (eff_t > cand_eff_lim);
         bool s8_bmax_done = false;
@@ -1581,9 +1580,9 @@ __aicore__ inline void qli_device_body(
                     asc_copy_ub2ub(send_pkt_ub + sent::kPktScOff,
                                    reinterpret_cast<__ubuf__ uint8_t*>(s2_stage_sc), sc_b);
                 }
-                vf_encode_15b_u32_512(
-                    reinterpret_cast<__ubuf__ uint32_t*>(send_pkt_ub + sent::kPktIdxOff),
-                    s2_stage_idx, loc_cnt);
+                vf_pack_s8_offsets(
+                    reinterpret_cast<__ubuf__ uint16_t*>(send_pkt_ub + sent::kPktIdxOff),
+                    s2_stage_idx, loc_cnt, my_rank_ti_beg * kTileKeys);
                 if (my_bmax_cnt > 0u) {
                     asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID4);
                     asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID4);
@@ -1706,10 +1705,11 @@ __aicore__ inline void qli_device_body(
                         const uint32_t rc = reinterpret_cast<__ubuf__ uint32_t*>(rpkt)[0];
                         if (rc == 0u) continue;
                         auto* rsc = reinterpret_cast<__ubuf__ uint16_t*>(rpkt + sent::kPktScOff);
-                        auto* rix = reinterpret_cast<__ubuf__ uint32_t*>(rpkt + sent::kPktIdxOff);
+                        auto* rix = reinterpret_cast<__ubuf__ uint16_t*>(rpkt + sent::kPktIdxOff);
+                        const uint32_t base = s8_tile_begin(req_total_tiles, r) * kTileKeys;
                         if (rc == 512u && (g_tot & 127u) == 0u) {
                             vf_copy_u16_512(m_sc_ub + g_tot, rsc);
-                            vf_decode_15b_u32_512(m_idx_ub + g_tot, rix);
+                            vf_widen_u16_to_i32<true>(m_idx_ub + g_tot, rix, 512u, base);
                         } else {
                             if (!used_scalar_m && g_tot > 0u) {
                                 asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID5);
@@ -1717,9 +1717,8 @@ __aicore__ inline void qli_device_body(
                             }
                             used_scalar_m = true;
                             for (uint32_t j = 0u; j < rc; ++j) {
-                                const uint32_t w = rix[j];
                                 m_sc_ub[g_tot + j] = rsc[j];
-                                m_idx_ub[g_tot + j] = static_cast<int32_t>((w & 0x7FFFu) | ((w >> 16) << 15));
+                                m_idx_ub[g_tot + j] = static_cast<int32_t>(base + rix[j]);
                             }
                         }
                         g_tot += rc;

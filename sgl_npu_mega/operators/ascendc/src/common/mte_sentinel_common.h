@@ -102,9 +102,9 @@ static_assert(kEndWords <= 9830400u, "mb64_rsag must fit in [32.0 MiB .. 37.5 Mi
 //    Packet layout (8,192 B, all sub-fields 256B-aligned for pure SIMD load/store):
 //      [0..256)     : header (hdr[0]=loc_cnt, hdr[1]=bmax_cnt, rest 0)
 //      [256..1280)  : 512 x u16 sortable scores (<= 0xFFFE)
-//      [1280..3328) : 512 x u32 15b-safe encoded indices (bit 15 = 0 in both halves)
-//      [3328..7936) : <= 2,304 x u16 candidate block max (covers up to 147,456 keys)
-//      [7936..8192) : zero pad
+//      [1280..2304) : 512 x u16 key offsets relative to the sender's first tile
+//      [2304..6912) : optional <= 2,304 x u16 candidate block maxima
+//    Keep the 8 KiB GM slot stride independent of the actual transfer size.
 namespace qli_s8 {
 constexpr uint32_t kBaseWords       = 9961472u; // 38.0 MiB
 constexpr uint32_t kLanes           = 64u;
@@ -116,8 +116,9 @@ constexpr uint32_t kMaxBmaxPerRank  = 2304u;    // 4,608 B -> 8 ranks cover 18,4
 constexpr uint32_t kPktHdrBytes     = 256u;
 constexpr uint32_t kPktScOff        = 256u;
 constexpr uint32_t kPktIdxOff       = 1280u;
-constexpr uint32_t kPktBmaxOff      = 3328u;
-constexpr uint32_t kPktNoBmaxBytes  = 3328u;    // 13 x 256 B (256B aligned)
+constexpr uint32_t kPktBmaxOff      = kPktIdxOff + 512u * sizeof(uint16_t);
+constexpr uint32_t kPktNoBmaxBytes  = kPktBmaxOff;
+static_assert(kPktBmaxOff % 256u == 0u && kPktBmaxOff + 2u * kMaxBmaxPerRank <= kSliceBytes);
 constexpr uint32_t kLaneWords       = kWorld * kSliceWords; // 16,384 words (64 KiB)
 constexpr uint32_t kBankWords       = kLanes * kLaneWords;  // 1,048,576 words (4.0 MiB)
 constexpr uint32_t kPayloadWords    = kRing * kBankWords;   // 4,194,304 words (16.0 MiB)

@@ -105,6 +105,24 @@ class Dsv41Abi4DescriptorTests(unittest.TestCase):
                     tp_world=8, windows=wins,
                 )
 
+    def test_qli_tp8_sharding_thresholds(self):
+        def threshold(bs, emit, **kwargs):
+            return indexer_mod.pack_quant_lightning_indexer_params_list(
+                t=kwargs.pop("t", 6 * bs), bs=bs, max_pages=1088, max_idx_pages=2176,
+                cmp_ratio=1 if emit else 2, emit_candidates=emit, use_positions=emit,
+                tp_world=8, windows=_mock_windows(), **kwargs,
+            )[12:14]
+
+        for bs, compressed, full in ((1, 288, 416), (2, 192, 224), (4, 112, 112), (8, 80, 80)):
+            with self.subTest(bs=bs):
+                self.assertEqual(threshold(bs, False), [32, compressed])
+                self.assertEqual(threshold(bs, True), [32, full])
+        self.assertEqual(threshold(1, True, s8_min_tiles=64), [64, 0])
+        self.assertEqual(threshold(1, True, s8_min_tiles=0), [0, 0])
+        self.assertEqual(threshold(1, True, t=4), [32, 0])
+        self.assertEqual(threshold(1, False, topk=128), [32, 0])
+        self.assertEqual(threshold(3, False), [32, 0])
+
     def test_indexer_param_and_manifest_contracts(self):
         q_p = indexer_mod.pack_quant_lightning_indexer_params_list(
             t=48, bs=8, max_pages=1088, cmp_ratio=2, max_idx_pages=2048, emit_candidates=False
@@ -117,7 +135,7 @@ class Dsv41Abi4DescriptorTests(unittest.TestCase):
             emit_candidates=True, tp_rank=3, tp_world=8, windows=wins,
         )
         self.assertEqual(len(q_p8), indexer_mod.QUANT_LIGHTNING_INDEXER_TP8_PARAMS_LEN)
-        self.assertEqual(q_p8[10:13], [3, 8, indexer_mod.QUANT_LIGHTNING_INDEXER_DEFAULT_S8_MIN_TILES])
+        self.assertEqual(q_p8[10:14], [3, 8, 32, 80])
         unpacked_wins = [
             (q_p8[16 + 2 * i] & 0xFFFFFFFF) | ((q_p8[17 + 2 * i] & 0xFFFFFFFF) << 32)
             for i in range(8)
