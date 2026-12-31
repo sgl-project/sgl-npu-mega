@@ -42,12 +42,35 @@ fi
 cmake -S "$root" -B "$root/build" -DCMAKE_BUILD_TYPE=Release -DAICORE_ARCH=c310 \
     -DPython3_EXECUTABLE="$python"
 cmake --build "$root/build" --parallel "${JOBS:-8}"
-# Refresh the installed kernel list when operators are removed between builds.
-rm -rf "$operator_home/kernels"
+# Refresh installed kernel and fused-op outputs when operators change between builds.
+rm -rf "$operator_home/kernels" "$operator_home/fused_ops"
 cmake --install "$root/build"
 # libmega / libaicpu_manager now come from the bladert wheel, not from this build.
 for path in ascendc_ops.so kernels/moe_init_routing.o kernels/pack_scatter_dsa_c8_kv.o; do
     test -s "$operator_home/$path" || { echo "Missing $operator_home/$path" >&2; exit 1; }
+done
+for name in \
+    dsv41_attn_normal_mb_hc dsv41_draft_attn_sb dsv41_draft_ffn_sb dsv41_draft_moe_mb \
+    dsv41_draft_tail_mx4_mb dsv41_draft_tail_sb dsv41_dspark_seed_mx8_mb \
+    dsv41_dspark_static_epilogue dsv41_engram_hash_gather dsv41_head_input \
+    dsv41_indexed_q_prologue_mb dsv41_indexed_q_prologue_sb dsv41_kv_compressor \
+    dsv41_low_ratio_k_epilogue dsv41_mhc_boundary dsv41_quant_lightning_indexer \
+    dsv41_quant_sparse_lightning_indexer \
+    dsv41_replay_meta_batch dsv41_sharded_embed_mte64 dsv41_target_attn_hc_pa_ori_sb \
+    dsv41_target_attn_normal_mb dsv41_target_attn_normal_mb_hc \
+    dsv41_target_attn_pa_ori_sb dsv41_target_moe_mb dsv41_target_moe_sb \
+    dsv41_verify_in_graph_meta dsv41_vocab_top1_mx4_mb; do
+    test -s "$operator_home/kernels/${name}.o" || {
+        echo "Missing $operator_home/kernels/${name}.o" >&2
+        exit 1
+    }
+done
+fused_ops_dir="$operator_home/fused_ops"
+for name in moe moe_mb pa_kv_bridge dsv41_opcmd; do
+    test -s "$fused_ops_dir/lib${name}.so" || {
+        echo "Missing $fused_ops_dir/lib${name}.so" >&2
+        exit 1
+    }
 done
 wheels=$(mktemp -d)
 trap 'rm -rf "$wheels"' EXIT
@@ -61,7 +84,7 @@ if [[ "$no_install" -eq 0 ]]; then
     (cd "$wheels" && env -u PYTHONPATH \
         "$python" -m pip install --force-reinstall --no-deps "$wheels"/*.whl)
     # Import from the wheel only (no dev-tree PYTHONPATH or operator-home environment override).
-    (cd "$wheels" && env -u PYTHONPATH -u MEGA_KERNEL_HOME "$python" -c '
+    (cd "$wheels" && env -u PYTHONPATH -u MEGA_KERNEL_HOME -u SGLANG_NPU_DSV41_LIB_DIR "$python" -c '
 import importlib.util
 import json
 from bladert.graph.constants import operator_home
@@ -95,6 +118,15 @@ assert _payload.ASCENDC_OPS is not None, "ascendc_ops.so failed to load from the
 if importlib.util.find_spec("sglang") is not None:
     from sgl_npu_mega.integration.graph_backend import MegaGraphBackend
 from sgl_npu_mega.models.glm52.adapter import Target, NextN
+from sgl_npu_mega.models.dsv41_flash.weights import resolve_fused_ops_dir
+fused_ops_dir = resolve_fused_ops_dir()
+expected_fused = (payload / "fused_ops").resolve()
+assert fused_ops_dir == expected_fused, (
+    f"resolved fused_ops_dir={fused_ops_dir}, expected {expected_fused}"
+)
+assert (fused_ops_dir / "libmoe.so").is_file() and (fused_ops_dir / "libdsv41_opcmd.so").is_file(), (
+    f"wheel missing DeepSeek-V4.1-Flash fused megakernel libraries under {fused_ops_dir}"
+)
 ')
 fi
 mkdir -p "$root/dist"

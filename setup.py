@@ -27,6 +27,45 @@ def _artifact_home() -> Path:
 #: Payload library name written into the wheel.
 PAYLOAD_SO_NAME = "ascendc_ops.so"
 
+#: Required DeepSeek-V4.1-Flash host-runtime libraries when fused_ops/ is built.
+DSV41_FUSED_OPS = (
+    "libdsv41_opcmd.so",
+    "libmoe.so",
+    "libmoe_mb.so",
+    "libpa_kv_bridge.so",
+)
+
+#: Required DeepSeek-V4.1-Flash BladeRT ABI-4 native kernel objects when fused_ops/ is built.
+DSV41_NATIVE_KERNELS = (
+    "dsv41_attn_normal_mb_hc",
+    "dsv41_draft_attn_sb",
+    "dsv41_draft_ffn_sb",
+    "dsv41_draft_moe_mb",
+    "dsv41_draft_tail_mx4_mb",
+    "dsv41_draft_tail_sb",
+    "dsv41_dspark_seed_mx8_mb",
+    "dsv41_dspark_static_epilogue",
+    "dsv41_engram_hash_gather",
+    "dsv41_head_input",
+    "dsv41_indexed_q_prologue_mb",
+    "dsv41_indexed_q_prologue_sb",
+    "dsv41_kv_compressor",
+    "dsv41_low_ratio_k_epilogue",
+    "dsv41_mhc_boundary",
+    "dsv41_quant_lightning_indexer",
+    "dsv41_quant_sparse_lightning_indexer",
+    "dsv41_replay_meta_batch",
+    "dsv41_sharded_embed_mte64",
+    "dsv41_target_attn_hc_pa_ori_sb",
+    "dsv41_target_attn_normal_mb",
+    "dsv41_target_attn_normal_mb_hc",
+    "dsv41_target_attn_pa_ori_sb",
+    "dsv41_target_moe_mb",
+    "dsv41_target_moe_sb",
+    "dsv41_verify_in_graph_meta",
+    "dsv41_vocab_top1_mx4_mb",
+)
+
 
 def _locate_ascendc_sources(home: Path) -> tuple[Path, Path, Path | None]:
     if (home / PAYLOAD_SO_NAME).is_file():
@@ -79,7 +118,7 @@ class BuildPyWithAscendc(build_py):
                 stacklevel=2,
             )
             return
-        _, so_src, kernels_src = payload
+        ascendc_root, so_src, kernels_src = payload
         dest = Path(self.build_lib) / "sgl_npu_mega" / "operators" / "runtime"
         kernels_dest = dest / "kernels"
         kernels_dest.mkdir(parents=True, exist_ok=True)
@@ -102,18 +141,46 @@ class BuildPyWithAscendc(build_py):
         if not manifest:
             raise FileNotFoundError(f"No kernel .o files next to {kernels_src}")
 
+        fused_ops: list[str] = []
+        fused_src = ascendc_root / "fused_ops"
+        if not fused_src.is_dir():
+            candidate = ROOT / "output" / "ascendc" / "fused_ops"
+            if candidate.is_dir():
+                fused_src = candidate
+        if fused_src.is_dir():
+            missing_so = [
+                name for name in DSV41_FUSED_OPS if not (fused_src / name).is_file()
+            ]
+            if missing_so:
+                raise FileNotFoundError(
+                    f"Incomplete DeepSeek-V4.1-Flash fused_ops under {fused_src}; "
+                    f"missing: {', '.join(missing_so)}"
+                )
+            missing_obj = [
+                f"{name}.o" for name in DSV41_NATIVE_KERNELS if name not in manifest
+            ]
+            if missing_obj:
+                raise FileNotFoundError(
+                    f"Incomplete DeepSeek-V4.1-Flash BladeRT kernels under {kernels_src}; "
+                    f"missing: {', '.join(missing_obj)}"
+                )
+            fused_dest = dest / "fused_ops"
+            fused_dest.mkdir(parents=True, exist_ok=True)
+            for name in DSV41_FUSED_OPS:
+                shutil.copy2(fused_src / name, fused_dest / name)
+            fused_ops = list(DSV41_FUSED_OPS)
+
+        artifacts: dict[str, object] = {
+            "version": 1,
+            # BladeRT resolves the library through this field, so the
+            # payload no longer depends on its legacy default name.
+            "operator_so": PAYLOAD_SO_NAME.removesuffix(".so"),
+            "kernels": manifest,
+        }
+        if fused_ops:
+            artifacts["fused_ops"] = fused_ops
         (dest / "artifacts.json").write_text(
-            json.dumps(
-                {
-                    "version": 1,
-                    # BladeRT resolves the library through this field, so the
-                    # payload no longer depends on its legacy default name.
-                    "operator_so": PAYLOAD_SO_NAME.removesuffix(".so"),
-                    "kernels": manifest,
-                },
-                indent=2,
-            )
-            + "\n",
+            json.dumps(artifacts, indent=2) + "\n",
             encoding="utf-8",
         )
 

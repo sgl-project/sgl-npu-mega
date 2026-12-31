@@ -18,21 +18,32 @@ Dependencies are strictly one-way (`sglang` → `sgl_npu_mega` → `bladert`). I
 
 `register()` keeps model modules and NPU device initialization deferred (importing
 only `sglang.kernels.plugin_kernels.npu.spec` and lightweight hooks) and performs
-three actions:
+four actions:
 
 1. Registers lazy spec paths via `sglang.kernels.plugin_kernels.npu.spec.register`:
    - `GlmMoeDsaForCausalLM` → `sgl_npu_mega.models.glm52.spec:TARGET`
    - `GlmMoeDsaForCausalLMNextN` → `sgl_npu_mega.models.glm52.spec:NEXTN`
+   - `DeepseekV4ForCausalLM` → `sgl_npu_mega.models.dsv41_flash.spec:TARGET`
+   - `DeepseekV4ForCausalLMDSpark` → `sgl_npu_mega.models.dsv41_flash.spec:NEXTN`
 2. Installs `integration.profile_follow.install_profile_follow()` so SGLang's `/start_profile` / `/stop_profile` automatically opens BladeRT profiling windows and flushes in-memory graph metadata (`integration.graph_registry`).
 3. Installs `integration.arg_gate.install_arg_gate()` to warn on unsupported server configurations during argument resolution without raising.
+4. Installs `integration.mxfp4_pad.install_mxfp4_odd_k_pad()` via a lazy `sys.meta_path` hook (without importing `torch` or SGLang modules at registration time) to provide Pure-TP8 Ascend 950 compatibility for DeepSeek-V4.1-Flash: odd-K MXFP4/MXFP8 padding (288 → 320), non-CUDA `is_symm_workspace_supported` guard, MQSMLA 64-head ABI padding for Target and Draft, and legacy QSLI/mHC adapters.
 
 At model initialization (`init_attention_backends`), the host calls `spec.prepare_*` → `integration.binding.open_role(...)`, which checks common deployment gates (`decode.backend == "full"`, `serving_config_failures`, physical request slots, overlap plan stream disabled, memory saver disabled) and model-specific KV/layout checks (`sglang_bridge.accept`). Expected unsupported configurations return SGLang's `Decline`, leaving the host on its native NPU graph path.
 
-## 3. Mixed-graph backend (`MegaGraphBackend`)
+## 3. Mixed-graph backend (`MegaGraphBackend`) and `GraphStrategy`
 
-`MegaGraphBackend` subclasses SGLang's `NPUCudaGraphBackend` and overrides `capture_one`, `replay`, and `cleanup` while inheriting `can_run`.
+`MegaGraphBackend` subclasses SGLang's `NPUCudaGraphBackend` and overrides `capture_one`, `can_run`, `replay`, and `cleanup`. Models can either use the default BladeRT Session tables (GLM-5.3/5.2) or provide a lightweight `GraphStrategy` subclass via `bridge.graph_strategy(runner, binding)` (DeepSeek-V4.1-Flash).
 
-### Capture (`capture_one`)
+### DeepSeek-V4.1-Flash + DSPARK (`Dsv41FlashGraphStrategy`)
+
+`sgl_npu_mega/models/dsv41_flash/` runs 0-break 1-segment BladeRT `GraphUnit` execution by default (`SGLANG_NPU_DSV41_BLADERT_TARGET=1`, `SGLANG_NPU_DSV41_BLADERT_DRAFT=1`) backed by 27 self-owned AscendC ABI-4 native `.o` kernels (`dsv41_*.o`, using BladeRT-safe cross-core rendezvous sync IDs `{6/22, 8, 7/23}`), while retaining `libmoe_mb.so` for eager prefill / non-greedy fallback and `libpa_kv_bridge.so` for out-of-graph extend cache-loc assignment:
+
+- `Dsv41FlashBridge` validates `DeepseekV4ForCausalLM` / `DeepseekV4ForCausalLMDSpark`, rejects unsupported bounded SWA replay (`request_window`) and reversed capture order (`SGLANG_NPU_SHARE_DSPARK_GRAPH_POOL=1`), and keeps host weight storage intact during `Binding.build`.
+- `Dsv41FlashGraphStrategy(GraphStrategy)` receives `runner` directly from `Dsv41FlashBridge.graph_strategy(runner, binding)`, attaches `Dsv41TargetRuntime` (`target.py`) and `Dsv41DraftRuntime` (`draft.py`) — sharing weight packing, safetensors streaming, unbounded capture-scoped `_OpCmdKeepalive`, ctypes OpCommand bindings, and TP8 UB_MEM reduction in `weights.py` — together with `DsparkVerifyEpilogue` greedy-verify fail-closed guard and `DsparkDraftSampler`. After `backend.capture_native(...)`, when BladeRT flags are enabled, it compiles a single 1-segment `GraphUnit` per shape (`114/113` nodes for 40L Target Verify SB/MB, `9` nodes for 3-Stage Draft), replaying `unit.run()` on the hot path or delegating directly to `backend.replay_native(...)` when unset.
+- `PackCache` (`pack_cache.py`) optionally caches deterministic per-rank packed TP8 target weights on disk (`SGLANG_NPU_DSV41_PACK_CACHE`) keyed by checkpoint fingerprint (including index and safetensors shard sizes/mtimes) and active packing flags.
+
+### Capture (`capture_one`) — GLM-5.3/5.2 BladeRT Sessions
 
 1. Captures the native NPU graph via `super().capture_one(...)` so every shape keeps its native fallback in `_graphs[shape_key]` (running before the vote when `capture_inputs` is `None` so capture hooks can observe the batch, or after the vote when `capture_inputs` is provided).
 2. Checks local admissibility (`target_route` for Target, `supports_batch_layout` for Draft) and runs a cross-rank `MIN` vote (`agree_target_route`).
@@ -58,7 +69,9 @@ In the default `replicated` vote mode (`SGLANG_NPU_MK_TP_VOTE=replicated`), Targ
 
 - **`operators/native/`** (31 modules): explicit `TiledOperator` contracts keyed by Torch/TorchNPU overloads in `TORCH_CAPTURE`. `aten::cat` is dispatched by tensor-list length and dtype (2-way bf16 only). FP8 `dst_type` maps accept `torch.float8_e4m3fn`, `torch_npu.float8_e4m3fn`, and the legacy ScalarType 24. Unregistered ops stay outside the graph unless an export cache entry exists or `MK_AUTO_COARSE_COLD=1`.
 - **`operators/collectives/`**: captures `_c10d_functional` `all_reduce` (P2P IPC fast path for small/medium BF16 payloads with HCCL AIV fallback), `all_gather_into_tensor` (auto-tiered CCU domains, used by TP `ParallelLinear` LM head), and `wait_tensor`.
-- **`operators/ascendc/`**: capture-only handwritten AscendC kernels (`moe_init_routing` for small direct-route windows, `pack_scatter_dsa_c8_kv` for C8 KV packing), built into `ascendc_ops.so` + `.o` files and bundled in the platform wheel under `sgl_npu_mega/operators/runtime/`.
+- **`operators/ascendc/src/`** (per-operator layout):
+  - GLM-5.3 capture-only handwritten AscendC operators (`moe_init_routing/`, `pack_scatter_dsa_c8_kv/`), built via CMake into `output/ascendc/ascendc_ops.so` + `output/ascendc/kernels/*.o` and bundled into `sgl_npu_mega/operators/runtime/` inside the platform wheel.
+  - DeepSeek-V4.1-Flash native AscendC fused operators organized by operator directory (`common/`, `opcmd_bridge/`, `fused_moe/`, `fused_pa_attn/`, `draft_ffn/`, `mhc_boundary/`, `engram_hash_gather/`, `sharded_embed_comm/`, `vocab_top1_head/`, `dspark_draft_tail/`, `dspark_seed_head/`, `pa_kv_bridge/`, `low_ratio_k_epilogue/`, `kv_compressor/`, `quant_lightning_indexer/`, `quant_sparse_lightning_indexer/`), each split into standard `op_host/` and `op_kernel/` layers. All 4 runtime support shared libraries (`output/ascendc/fused_ops/lib{moe,moe_mb,pa_kv_bridge,dsv41_opcmd}.so`) and 27 BladeRT ABI-4 native `.o` kernels (`output/ascendc/kernels/dsv41_*.o`) are compiled and installed directly by `operators/ascendc/src/CMakeLists.txt` (`BUILD_FUSED_OPS=ON`), validated by `scripts/build.sh` and `setup.py`, and bundled into `sgl_npu_mega/operators/runtime/` inside the wheel.
 
 ## 5. Data ownership
 

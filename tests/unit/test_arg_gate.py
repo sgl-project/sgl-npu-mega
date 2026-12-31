@@ -267,6 +267,28 @@ class ArgGateTests(unittest.TestCase):
 
         self.assertIs(GLM52, SUPPORTED_MODELS["GlmMoeDsaForCausalLM"].constraints)
 
+    def test_non_dsv4_architecture_uninstalls_dsv4_meta_path_finder(self):
+        from sgl_npu_mega.integration import mxfp4_pad
+
+        self.addCleanup(mxfp4_pad.reset_for_tests)
+        mxfp4_pad.reset_for_tests()
+        self.assertTrue(mxfp4_pad.install_mxfp4_odd_k_pad())
+        self.assertIsNotNone(mxfp4_pad._finder)
+
+        # DSV4 retains the lazy finder.
+        arg_gate._around(
+            _cfg(
+                kv_cache_dtype="auto",
+                _model_config=NS(hf_config=NS(architectures=["DeepseekV4ForCausalLM"])),
+            ),
+            Mock(),
+        )
+        self.assertIsNotNone(mxfp4_pad._finder)
+
+        # Non-DSV4 (e.g. GLM-5.3) removes it from sys.meta_path.
+        arg_gate._around(_cfg(), Mock())
+        self.assertIsNone(mxfp4_pad._finder)
+
     def test_gate_imports_no_device_stack(self):
         for path in (
             ROOT / "sgl_npu_mega" / "__init__.py",

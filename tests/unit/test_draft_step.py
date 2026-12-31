@@ -14,6 +14,9 @@ try:  # NPU-only dependencies: the CPU unit gate must skip, not fail
 except Exception as exc:  # pragma: no cover - depends on the runner
     raise unittest.SkipTest(f"requires sglang, bladert, torch_npu: {exc}") from exc
 
+from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+    DecodeCudaGraphRunner,
+)
 from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
     EAGLEDraftCudaGraphRunner,
 )
@@ -197,7 +200,45 @@ class DraftSwitchTests(unittest.TestCase):
                     draft_runner, enable_memory_saver=True
                 )
             )
+            # GLM-5.3 nextn must reject plain DecodeCudaGraphRunner and subclasses
+            # (such as EAGLEDraftExtendCudaGraphRunner).
+            plain_decode_runner = object.__new__(DecodeCudaGraphRunner)
+
+            class _FakeDraftExtendRunner(DecodeCudaGraphRunner):
+                pass
+
+            extend_runner = object.__new__(_FakeDraftExtendRunner)
+            self.assertIsNone(
+                Binding("nextn", "stepwise", 7, Mock(), constraints=GLM52).graph_backend(
+                    plain_decode_runner, False
+                )
+            )
+            self.assertIsNone(
+                Binding("nextn", "stepwise", 7, Mock(), constraints=GLM52).graph_backend(
+                    extend_runner, False
+                )
+            )
             backend.assert_not_called()
+
+            # A strategy-bearing bridge (DSV4.1 DSPARK) admits exact DecodeCudaGraphRunner
+            # for nextn while still rejecting subclasses like draft-extend.
+            class _StrategyBridge:
+                def graph_strategy(self, runner, npu_binding):
+                    return ("strategy", runner, npu_binding)
+
+            strategy_binding = Binding(
+                "nextn", "stepwise", 1, _StrategyBridge(), constraints=GLM52
+            )
+            self.assertIsNone(strategy_binding.graph_backend(extend_runner, False))
+            self.assertIs(
+                strategy_binding.graph_backend(plain_decode_runner, False),
+                backend.return_value,
+            )
+            backend.assert_called_once_with(
+                plain_decode_runner,
+                strategy_binding,
+                strategy=("strategy", plain_decode_runner, strategy_binding),
+            )
 
 
 class StepwiseDispatchTests(unittest.TestCase):

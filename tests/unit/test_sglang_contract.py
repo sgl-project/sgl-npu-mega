@@ -37,7 +37,6 @@ HOST_MODULES = {
     "sglang.srt.runtime_context": ("get_parallel", "get_server_args"),
     "sglang.srt.model_executor.model_runner": ("ModelRunner",),
     "sglang.srt.speculative.eagle_worker_v2": ("EagleDraftWorker",),
-    "sglang.srt.speculative.base_spec_worker": ("EagleDraftWorkerBase",),
 }
 HOST_PRIVATE_METHODS = {
     "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner": (
@@ -52,7 +51,7 @@ HOST_PRIVATE_METHODS = {
 }
 HOST_PRIVATE_ATTRS = {
     "sglang.srt.model_executor.model_runner.ModelRunner": ("canary_manager",),
-    "sglang.srt.speculative.base_spec_worker.EagleDraftWorkerBase": (
+    "sglang.srt.speculative.eagle_worker_v2.EagleDraftWorker": (
         "_topk1_parents_prealloc",
         "_topk1_score_indices_prealloc",
     ),
@@ -118,6 +117,7 @@ class PluginSurfaceTests(unittest.TestCase):
         self.assertIn("register", _top_names(_parse("sgl_npu_mega/__init__.py")))
         self.assertIn("sglang.kernels.plugin_kernels.npu.spec", (ROOT / "sgl_npu_mega/__init__.py").read_text(encoding="utf-8"))
         self.assertLessEqual({"TARGET", "NEXTN"}, _top_names(_parse("sgl_npu_mega/models/glm52/spec.py")))
+        self.assertLessEqual({"TARGET", "NEXTN"}, _top_names(_parse("sgl_npu_mega/models/dsv41_flash/spec.py")))
         self.assertLessEqual({"capture_one", "replay", "cleanup"}, _class_methods(_parse("sgl_npu_mega/integration/graph_backend.py"), "MegaGraphBackend"))
         self.assertLessEqual({"graph_backend", "target_route"}, _class_methods(_parse("sgl_npu_mega/integration/binding.py"), "Binding"))
 
@@ -133,6 +133,7 @@ class PluginSurfaceTests(unittest.TestCase):
             patch.dict(SUPPORTED_MODELS, ExampleTarget=provider),
             patch.dict(sys.modules, {"sglang.kernels.plugin_kernels.npu.spec": NS(register=registry)}),
             patch("sgl_npu_mega.integration.arg_gate.install_arg_gate"),
+            patch("sgl_npu_mega.integration.mxfp4_pad.install_mxfp4_odd_k_pad"),
             patch("sgl_npu_mega.integration.profile_follow.install_profile_follow"),
         ):
             register()
@@ -141,6 +142,8 @@ class PluginSurfaceTests(unittest.TestCase):
             {
                 "GlmMoeDsaForCausalLM": "sgl_npu_mega.models.glm52.spec:TARGET",
                 "GlmMoeDsaForCausalLMNextN": "sgl_npu_mega.models.glm52.spec:NEXTN",
+                "DeepseekV4ForCausalLM": "sgl_npu_mega.models.dsv41_flash.spec:TARGET",
+                "DeepseekV4ForCausalLMDSpark": "sgl_npu_mega.models.dsv41_flash.spec:NEXTN",
                 "ExampleTarget": "example.spec:TARGET",
             },
         )
@@ -163,6 +166,7 @@ class PluginSurfaceTests(unittest.TestCase):
             "sglang.kernels.plugin_kernels.npu.spec", "sglang.srt.environ",
             "sglang.srt.model_executor.runner.decode_cuda_graph_runner",
             "sglang.srt.runtime_context", "sglang.srt.speculative.eagle_draft_cuda_graph_runner",
+            "sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner",
         )}
         with patch.dict(vars(integration)), patch.dict(sys.modules, host):
             from sgl_npu_mega.integration import binding
@@ -221,15 +225,21 @@ class HostContractTests(unittest.TestCase):
             patch.object(plugins, "entry_points", return_value=providers),
             patch.object(plugins.envs.SGLANG_PLUGINS, "get", return_value=None),
             patch("sgl_npu_mega.integration.profile_follow.install_profile_follow", return_value=True),
+            patch("sgl_npu_mega.integration.mxfp4_pad.install_mxfp4_odd_k_pad", return_value=True),
         ):
             callback, _ = plugins.load_plugins_by_group(group)["npu_megakernel"]
             callback()
             callback()
-            for arch, role, attr in (("GlmMoeDsaForCausalLM", "target", "TARGET"), ("GlmMoeDsaForCausalLMNextN", "nextn", "NEXTN")):
+            for arch, role, mod_path, attr in (
+                ("GlmMoeDsaForCausalLM", "target", "glm52.spec", "TARGET"),
+                ("GlmMoeDsaForCausalLMNextN", "nextn", "glm52.spec", "NEXTN"),
+                ("DeepseekV4ForCausalLM", "target", "dsv41_flash.spec", "TARGET"),
+                ("DeepseekV4ForCausalLMDSpark", "nextn", "dsv41_flash.spec", "NEXTN"),
+            ):
                 exp = spec.MegakernelSpec(role, lambda resources, cfg: None)
                 with patch.object(spec, "import_module", return_value=NS(**{attr: exp})) as load:
                     self.assertIs(spec.find_spec(arch), exp)
-                    load.assert_called_once_with("sgl_npu_mega.models.glm52.spec")
+                    load.assert_called_once_with(f"sgl_npu_mega.models.{mod_path}")
             self.assertIsNone(spec.find_spec("UnregisteredModel"))
 
     def test_tp_routing_checked_and_online_updates_guarded(self):
