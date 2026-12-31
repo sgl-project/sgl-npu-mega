@@ -463,14 +463,16 @@ class Dsv41DraftResourceTests(unittest.TestCase):
             load = reader.return_value.load_draft_stage_sym288_mb
             load.side_effect = [{}, OSError("read failed")]
             with self.assertRaises(OSError):
-                rt._ensure_mb_resources()
+                rt._ensure_mb_resources(attn_ws_bytes=64, moe_ws_misc_bytes=128)
             self.assertFalse(rt._mb_experts)
             alloc.assert_not_called()
             reader.return_value.close.assert_called_once()
             load.side_effect = [{"b": i} for i in range(3)]
-            rt._ensure_mb_resources()
+            rt._ensure_mb_resources(attn_ws_bytes=64, moe_ws_misc_bytes=128)
+            alloc.assert_any_call((64,), torch.uint8, rt.device, 64)
+            alloc.assert_any_call((128,), torch.uint8, rt.device, 64)
             packed = rt._mb_experts
-            rt._ensure_mb_resources()
+            rt._ensure_mb_resources(attn_ws_bytes=64, moe_ws_misc_bytes=128)
             self.assertIs(rt._mb_experts, packed)
             self.assertEqual([w["b"] for w in packed], [0, 1, 2])
             self.assertEqual(float(packed[2]["fn_dual"][0, 0]), 2.0)

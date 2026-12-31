@@ -13,8 +13,6 @@ from typing import Any
 
 import torch
 
-from sgl_npu_mega.operators.ascendc import draft_native as dn
-
 from .target import Dsv41TargetRuntime
 from .weights import (
     D,
@@ -218,7 +216,7 @@ class Dsv41DraftRuntime:
                 total_gb,
             )
 
-    def _ensure_mb_resources(self) -> None:
+    def _ensure_mb_resources(self, attn_ws_bytes: int, moe_ws_misc_bytes: int) -> None:
         """Pack rank-local sym288 weights once, after native capture and before the first MB graph."""
         if self._mb_experts:
             return
@@ -236,9 +234,9 @@ class Dsv41DraftRuntime:
         self.mb_onehot_64 = _alloc_aligned((64, 4), torch.float32, dev, 64)
         self.mb_onehot_64.zero_()
         self.mb_onehot_64[:, 0] = 1.0
-        self.mb_attn_ws = _alloc_aligned((dn.ATTN_MB_WS_BYTES,), torch.uint8, dev, 64)
+        self.mb_attn_ws = _alloc_aligned((attn_ws_bytes,), torch.uint8, dev, 64)
         self.mb_attn_ws.zero_()
-        self.mb_moe_ws_misc = _alloc_aligned((dn.MOE_MB_WS_MISC_BYTES,), torch.uint8, dev, 64)
+        self.mb_moe_ws_misc = _alloc_aligned((moe_ws_misc_bytes,), torch.uint8, dev, 64)
         self.mb_moe_ws_a = _alloc_aligned((192, 20, 4096), torch.uint8, dev, 64)
         self.mb_moe_ws_sa = _alloc_aligned((192, 20, 128), torch.uint8, dev, 64)
         self.mb_moe_out_bf16 = _alloc_aligned((64, D), torch.bfloat16, dev, 64)
@@ -527,6 +525,7 @@ class Dsv41DraftRuntime:
 
         from bladert.graph.capture.dag import MegaCapture
         from bladert.graph.native import load_native
+        from sgl_npu_mega.operators.ascendc import draft_native as dn
 
         load_native()
         rank, win_arr = self.reducer.windows()
@@ -660,7 +659,7 @@ class Dsv41DraftRuntime:
                     sync_all=sync_all,
                 )
         else:
-            self._ensure_mb_resources()
+            self._ensure_mb_resources(dn.ATTN_MB_WS_BYTES, dn.MOE_MB_WS_MISC_BYTES)
             for s_idx, ent in enumerate(self.stage_entries):
                 ori_kv = pool.get_swa_buffer(ent["layer_id"]).view(torch.uint8)
                 ori_kv_layers.append(ori_kv)
