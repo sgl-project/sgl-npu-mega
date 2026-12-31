@@ -406,6 +406,57 @@ class Dsv41MirrorlessAndPolicyTests(unittest.TestCase):
         self.assertEqual(_resolve_max_rope_len(cfg_short, 135168), 65536)
 
 
+class Dsv41DraftResourceTests(unittest.TestCase):
+    def test_expert_shards_match_full_packed_channels(self):
+        import torch
+        from sgl_npu_mega.models.dsv41_flash import weights
+
+        reader = weights._SafetensorSliceReader.__new__(weights._SafetensorSliceReader)
+        with patch.multiple(weights, D=64, H=256, H_LOCAL=32):
+            tensors = {}
+            for e in (7, 8):
+                for name in ("w1", "w3", "w2"):
+                    n, k = (64, 256) if name == "w2" else (256, 64)
+                    for suffix, div in (("weight", 2), ("scale", 32)):
+                        data = torch.arange(n * k // div).reshape(n, k // div) + len(tensors)
+                        tensors[f"experts.{e}.{name}.{suffix}"] = (data.byte(),)
+            reader.get = tensors.__getitem__
+            ids = range(7, 9)
+            full = reader._read_experts("experts.", ids)
+            self.assertTrue(torch.equal(full[0][1, 1], tensors["experts.8.w3.weight"][0]))
+            shards = [reader._read_experts("experts.", ids, shard_rank=r) for r in range(8)]
+            for actual, expected in zip(zip(*shards), full):
+                self.assertTrue(torch.equal(torch.cat(actual, dim=2), expected))
+
+    def test_mb_weights_published_once_after_complete_load(self):
+        import torch
+        from sgl_npu_mega.models.dsv41_flash import draft
+
+        rt = draft.Dsv41DraftRuntime.__new__(draft.Dsv41DraftRuntime)
+        rt._model_path, rt.rank, rt.device = "checkpoint", 2, torch.device("cpu")
+        rt._mb_experts = []
+        rt.stage_entries = [dict(ffn_v={"fn": torch.full((2, 4), float(i))}) for i in range(3)]
+        with patch.object(draft, "_SafetensorSliceReader") as reader, patch.object(
+            draft, "_alloc_aligned", return_value=torch.zeros(2, 4)
+        ) as alloc:
+            load = reader.return_value.load_draft_stage_sym288_mb
+            load.side_effect = [{}, OSError("read failed")]
+            with self.assertRaises(OSError):
+                rt._ensure_mb_resources()
+            self.assertFalse(rt._mb_experts)
+            alloc.assert_not_called()
+            reader.return_value.close.assert_called_once()
+            load.side_effect = [{"b": i} for i in range(3)]
+            rt._ensure_mb_resources()
+            packed = rt._mb_experts
+            rt._ensure_mb_resources()
+            self.assertIs(rt._mb_experts, packed)
+            self.assertEqual([w["b"] for w in packed], [0, 1, 2])
+            self.assertEqual(float(packed[2]["fn_dual"][0, 0]), 2.0)
+            self.assertEqual(reader.call_count, 2)
+            self.assertEqual(reader.return_value.close.call_count, 2)
+
+
 class Dsv41GraphStrategyCollectiveAndRecaptureTests(unittest.TestCase):
     @staticmethod
     def _make_binding():

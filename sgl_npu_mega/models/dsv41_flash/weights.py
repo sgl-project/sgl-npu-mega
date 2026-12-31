@@ -598,6 +598,26 @@ class _SafetensorSliceReader:
             shdown = sw2[:, lo:hi].to(torch.bfloat16).contiguous().to(device)
         return shup, shdown
 
+    def _read_experts(
+        self, prefix: str, ids: range, *, shard_rank: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Read whole local experts for redistribution, or a TP slice of every expert."""
+        width = H if shard_rank is None else H_LOCAL
+        lo = 0 if shard_rank is None else shard_rank * width
+        hi = lo + width
+        w13_q = torch.empty((len(ids), 2, width, D // 2), dtype=torch.uint8)
+        w13_s = torch.empty((len(ids), 2, width, D // 32), dtype=torch.uint8)
+        w2_q = torch.empty((len(ids), D, width // 2), dtype=torch.uint8)
+        w2_s = torch.empty((len(ids), D, width // 32), dtype=torch.uint8)
+        for j, expert in enumerate(ids):
+            key = f"{prefix}{expert}."
+            for slot, name in enumerate(("w1", "w3")):
+                w13_q[j, slot].copy_(self.get(f"{key}{name}.weight")[0].view(torch.uint8)[lo:hi])
+                w13_s[j, slot].copy_(self.get(f"{key}{name}.scale")[0].view(torch.uint8)[lo:hi])
+            w2_q[j].copy_(self.get(f"{key}w2.weight")[0].view(torch.uint8)[:, lo // 2:hi // 2])
+            w2_s[j].copy_(self.get(f"{key}w2.scale")[0].view(torch.uint8)[:, lo // 32:hi // 32])
+        return w13_q, w13_s, w2_q, w2_s
+
     def load_layer_tp8_moe(
         self,
         layer_id: int,
@@ -606,54 +626,15 @@ class _SafetensorSliceReader:
         group: Any = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Load one layer's TP8 MXFP4 sym-288 experts plus BF16 shared expert shards."""
-        lo = rank * H_LOCAL
-        hi = lo + H_LOCAL
         pfx = f"layers.{layer_id}.ffn.experts."
-
         if group is not None:
             ep = E_TARGET // WORLD
-            first_e = rank * ep
-            w13_q_cpu = torch.empty((ep, 2, H, D // 2), dtype=torch.uint8)
-            w13_s_cpu = torch.empty((ep, 2, H, D // 32), dtype=torch.uint8)
-            w2_q_cpu = torch.empty((ep, D, H // 2), dtype=torch.uint8)
-            w2_s_cpu = torch.empty((ep, D, H // 32), dtype=torch.uint8)
-            for j in range(ep):
-                e = first_e + j
-                w13_q_cpu[j, 0].copy_(self.get(f"{pfx}{e}.w1.weight")[0].view(torch.uint8))
-                w13_q_cpu[j, 1].copy_(self.get(f"{pfx}{e}.w3.weight")[0].view(torch.uint8))
-                w13_s_cpu[j, 0].copy_(self.get(f"{pfx}{e}.w1.scale")[0].view(torch.uint8))
-                w13_s_cpu[j, 1].copy_(self.get(f"{pfx}{e}.w3.scale")[0].view(torch.uint8))
-                w2_q_cpu[j].copy_(self.get(f"{pfx}{e}.w2.weight")[0].view(torch.uint8))
-                w2_s_cpu[j].copy_(self.get(f"{pfx}{e}.w2.scale")[0].view(torch.uint8))
-            b, sb, db, dsb = redistribute_sym288(
-                w13_q_cpu.to(device),
-                w13_s_cpu.to(device),
-                w2_q_cpu.to(device),
-                w2_s_cpu.to(device),
-                group,
-            )
-            del w13_q_cpu, w13_s_cpu, w2_q_cpu, w2_s_cpu
+            raw = self._read_experts(pfx, range(rank * ep, (rank + 1) * ep))
+            b, sb, db, dsb = redistribute_sym288(*(w.to(device) for w in raw), group=group)
         else:
-            lo_b, hi_b = rank * (H_LOCAL // 2), (rank + 1) * (H_LOCAL // 2)
-            lo_s, hi_s = rank * (H_LOCAL // 32), (rank + 1) * (H_LOCAL // 32)
-            w13_q_cpu = torch.empty((E_TARGET, 2, H_LOCAL, D // 2), dtype=torch.uint8)
-            w13_s_cpu = torch.empty((E_TARGET, 2, H_LOCAL, D // 32), dtype=torch.uint8)
-            w2_q_cpu = torch.empty((E_TARGET, D, H_LOCAL // 2), dtype=torch.uint8)
-            w2_s_cpu = torch.empty((E_TARGET, D, H_LOCAL // 32), dtype=torch.uint8)
-            for e in range(E_TARGET):
-                w13_q_cpu[e, 0].copy_(self.get(f"{pfx}{e}.w1.weight")[0].view(torch.uint8)[lo:hi])
-                w13_q_cpu[e, 1].copy_(self.get(f"{pfx}{e}.w3.weight")[0].view(torch.uint8)[lo:hi])
-                w13_s_cpu[e, 0].copy_(self.get(f"{pfx}{e}.w1.scale")[0].view(torch.uint8)[lo:hi])
-                w13_s_cpu[e, 1].copy_(self.get(f"{pfx}{e}.w3.scale")[0].view(torch.uint8)[lo:hi])
-                w2_q_cpu[e].copy_(self.get(f"{pfx}{e}.w2.weight")[0].view(torch.uint8)[:, lo_b:hi_b])
-                w2_s_cpu[e].copy_(self.get(f"{pfx}{e}.w2.scale")[0].view(torch.uint8)[:, lo_s:hi_s])
-            b, sb, db, dsb = pack_sym288_local(
-                w13_q_cpu.to(device),
-                w13_s_cpu.to(device),
-                w2_q_cpu.to(device),
-                w2_s_cpu.to(device),
-            )
-            del w13_q_cpu, w13_s_cpu, w2_q_cpu, w2_s_cpu
+            raw = self._read_experts(pfx, range(E_TARGET), shard_rank=rank)
+            b, sb, db, dsb = pack_sym288_local(*(w.to(device) for w in raw))
+        del raw
 
         shup, shdown = self._load_shared_expert(
             f"layers.{layer_id}.ffn.shared_experts.", rank, device
@@ -723,20 +704,9 @@ class _SafetensorSliceReader:
     ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
         """Load one DSPARK draft stage's TP8 DraftMoE (128E) and DraftAttn MXFP8 weights."""
         ep = E_DRAFT // WORLD
-        first_e = rank * ep
-        pfx = f"mtp.{stage_id}.ffn.experts."
-        w13_q = torch.empty((ep, 2, H, D // 2), dtype=torch.uint8)
-        w13_s = torch.empty((ep, 2, H, D // 32), dtype=torch.uint8)
-        w2_q = torch.empty((ep, D, H // 2), dtype=torch.uint8)
-        w2_s = torch.empty((ep, D, H // 32), dtype=torch.uint8)
-        for j in range(ep):
-            e = first_e + j
-            w13_q[j, 0].copy_(self.get(f"{pfx}{e}.w1.weight")[0].view(torch.uint8))
-            w13_q[j, 1].copy_(self.get(f"{pfx}{e}.w3.weight")[0].view(torch.uint8))
-            w13_s[j, 0].copy_(self.get(f"{pfx}{e}.w1.scale")[0].view(torch.uint8))
-            w13_s[j, 1].copy_(self.get(f"{pfx}{e}.w3.scale")[0].view(torch.uint8))
-            w2_q[j].copy_(self.get(f"{pfx}{e}.w2.weight")[0].view(torch.uint8))
-            w2_s[j].copy_(self.get(f"{pfx}{e}.w2.scale")[0].view(torch.uint8))
+        w13_q, w13_s, w2_q, w2_s = self._read_experts(
+            f"mtp.{stage_id}.ffn.experts.", range(rank * ep, (rank + 1) * ep)
+        )
 
         b_mx, sb_mx = _draft_nd_to_mx80(
             w13_q.view(ep, 2 * H, D // 2).to(device), w13_s.view(ep, 2 * H, D // 32).to(device)
@@ -778,24 +748,8 @@ class _SafetensorSliceReader:
         self, stage_id: int, rank: int, device: torch.device
     ) -> dict[str, torch.Tensor]:
         """Pack one Draft stage's 128 experts into rank-local sym-288 MXFP4 for multi-batch MoE."""
-        lo, hi = rank * H_LOCAL, (rank + 1) * H_LOCAL
-        lo_b, hi_b = rank * (H_LOCAL // 2), (rank + 1) * (H_LOCAL // 2)
-        lo_s, hi_s = rank * (H_LOCAL // 32), (rank + 1) * (H_LOCAL // 32)
-        pfx = f"mtp.{stage_id}.ffn.experts."
-        w13_q = torch.empty((E_DRAFT, 2, H_LOCAL, D // 2), dtype=torch.uint8)
-        w13_s = torch.empty((E_DRAFT, 2, H_LOCAL, D // 32), dtype=torch.uint8)
-        w2_q = torch.empty((E_DRAFT, D, H_LOCAL // 2), dtype=torch.uint8)
-        w2_s = torch.empty((E_DRAFT, D, H_LOCAL // 32), dtype=torch.uint8)
-        for e in range(E_DRAFT):
-            w13_q[e, 0].copy_(self.get(f"{pfx}{e}.w1.weight")[0].view(torch.uint8)[lo:hi])
-            w13_q[e, 1].copy_(self.get(f"{pfx}{e}.w3.weight")[0].view(torch.uint8)[lo:hi])
-            w13_s[e, 0].copy_(self.get(f"{pfx}{e}.w1.scale")[0].view(torch.uint8)[lo:hi])
-            w13_s[e, 1].copy_(self.get(f"{pfx}{e}.w3.scale")[0].view(torch.uint8)[lo:hi])
-            w2_q[e].copy_(self.get(f"{pfx}{e}.w2.weight")[0].view(torch.uint8)[:, lo_b:hi_b])
-            w2_s[e].copy_(self.get(f"{pfx}{e}.w2.scale")[0].view(torch.uint8)[:, lo_s:hi_s])
-        b, sb, db, dsb = pack_sym288_local(
-            w13_q.to(device), w13_s.to(device), w2_q.to(device), w2_s.to(device)
-        )
+        raw = self._read_experts(f"mtp.{stage_id}.ffn.experts.", range(E_DRAFT), shard_rank=rank)
+        b, sb, db, dsb = pack_sym288_local(*(w.to(device) for w in raw))
         return dict(b=b, sb=sb, db=db, dsb=dsb)
 
     def close(self) -> None:

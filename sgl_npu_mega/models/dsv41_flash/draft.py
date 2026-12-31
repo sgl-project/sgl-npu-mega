@@ -76,23 +76,8 @@ class Dsv41DraftRuntime:
         self._active_bladert_meta: dict[Any, Any] = {}
 
         dev = self.device
-        self.enable_draft_mb = bool(getattr(self.reducer, "has_mb64", False))
-        if self.enable_draft_mb:
-            self.mb_onehot_64 = _alloc_aligned((64, 4), torch.float32, dev, 64)
-            self.mb_onehot_64.zero_()
-            self.mb_onehot_64[:, 0] = 1.0
-            self.mb_attn_ws = _alloc_aligned((dn.ATTN_MB_WS_BYTES,), torch.uint8, dev, 64)
-            self.mb_attn_ws.zero_()
-            self.mb_moe_ws_misc = _alloc_aligned((dn.MOE_MB_WS_MISC_BYTES,), torch.uint8, dev, 64)
-            self.mb_moe_ws_a = _alloc_aligned((192, 20, 4096), torch.uint8, dev, 64)
-            self.mb_moe_ws_sa = _alloc_aligned((192, 20, 128), torch.uint8, dev, 64)
-            self.mb_moe_out_bf16 = _alloc_aligned((64, D), torch.bfloat16, dev, 64)
-            self.mb_moe_next_post = _alloc_aligned((64, 4), torch.float32, dev, 64)
-            self.mb_moe_next_comb = _alloc_aligned((64, 4, 4), torch.float32, dev, 64)
-            self.mb_res_buf = [
-                _alloc_aligned((64, 4, D), torch.bfloat16, dev, 64),
-                _alloc_aligned((64, 4, D), torch.bfloat16, dev, 64),
-            ]
+        self._model_path = model_path
+        self._mb_experts: list[dict[str, torch.Tensor]] = []
 
         stages = model.stages
         hf_cfg = getattr(model, "config", None)
@@ -151,12 +136,6 @@ class Dsv41DraftRuntime:
                 moe_w, attn_w = reader.load_draft_stage_tp8(
                     s_idx, self.rank, dev, self.reducer.device_group
                 )
-                mb_moe_w = (
-                    reader.load_draft_stage_sym288_mb(s_idx, self.rank, dev)
-                    if self.enable_draft_mb
-                    else None
-                )
-                ffn_fn_dual = _pack_fn_dual(stage.hc_ffn_fn.data) if self.enable_draft_mb else None
                 gate = stage.mlp.gate
                 gate_w = gate.weight.data.to(torch.bfloat16).contiguous()
                 bias = _alloc_aligned((E_DRAFT,), torch.float32, dev, 64)
@@ -197,22 +176,11 @@ class Dsv41DraftRuntime:
                 attn_norm = _alloc_aligned((D,), torch.float32, dev, 64)
                 attn_norm.copy_(stage.input_layernorm.weight.data.float())
 
-                mb_w_ptrs = None
-                if mb_moe_w is not None and ffn_fn_dual is not None:
-                    mb_w_ptrs = (
-                        gate_w.data_ptr(), bias.data_ptr(), moe_w["shup"].data_ptr(), moe_w["shdown"].data_ptr(),
-                        mb_moe_w["b"].data_ptr(), mb_moe_w["sb"].data_ptr(), mb_moe_w["db"].data_ptr(), mb_moe_w["dsb"].data_ptr(),
-                        lut_buf.data_ptr(),
-                        ffn_fn_dual.data_ptr(), ffn_base.data_ptr(), ffn_scale.data_ptr(), ffn_norm.data_ptr(),
-                    )
                 self.stage_entries.append(
                     dict(
                         layer_id=int(sa.layer_id),
                         ffn_v=v,
                         ffn_scalars=(1.0, routed_scale, float(hc_cfg.eps), float(hc_cfg.rms_eps)),
-                        mb_moe_w=mb_moe_w,
-                        ffn_fn_dual=ffn_fn_dual,
-                        mb_w_ptrs=mb_w_ptrs,
                         attn_w=attn_w,
                         q_norm=sa.q_norm.weight.data.float().contiguous(),
                         kv_norm=sa.kv_norm.weight.data.float().contiguous(),
@@ -249,6 +217,40 @@ class Dsv41DraftRuntime:
                 total_gb - free_gb,
                 total_gb,
             )
+
+    def _ensure_mb_resources(self) -> None:
+        """Pack rank-local sym288 weights once, after native capture and before the first MB graph."""
+        if self._mb_experts:
+            return
+        dev = self.device
+        reader = _SafetensorSliceReader(self._model_path)
+        experts = []
+        try:
+            for idx, entry in enumerate(self.stage_entries):
+                weights = reader.load_draft_stage_sym288_mb(idx, self.rank, dev)
+                weights["fn_dual"] = _pack_fn_dual(entry["ffn_v"]["fn"])
+                experts.append(weights)
+        finally:
+            reader.close()
+
+        self.mb_onehot_64 = _alloc_aligned((64, 4), torch.float32, dev, 64)
+        self.mb_onehot_64.zero_()
+        self.mb_onehot_64[:, 0] = 1.0
+        self.mb_attn_ws = _alloc_aligned((dn.ATTN_MB_WS_BYTES,), torch.uint8, dev, 64)
+        self.mb_attn_ws.zero_()
+        self.mb_moe_ws_misc = _alloc_aligned((dn.MOE_MB_WS_MISC_BYTES,), torch.uint8, dev, 64)
+        self.mb_moe_ws_a = _alloc_aligned((192, 20, 4096), torch.uint8, dev, 64)
+        self.mb_moe_ws_sa = _alloc_aligned((192, 20, 128), torch.uint8, dev, 64)
+        self.mb_moe_out_bf16 = _alloc_aligned((64, D), torch.bfloat16, dev, 64)
+        self.mb_moe_next_post = _alloc_aligned((64, 4), torch.float32, dev, 64)
+        self.mb_moe_next_comb = _alloc_aligned((64, 4, 4), torch.float32, dev, 64)
+        self.mb_res_buf = [
+            _alloc_aligned((64, 4, D), torch.bfloat16, dev, 64),
+            _alloc_aligned((64, 4, D), torch.bfloat16, dev, 64),
+        ]
+
+        # Publish only when every descriptor input is ready. Keep the tensors alive across recaptures.
+        self._mb_experts = experts
 
     def _init_draft_tail(self, model: Any) -> None:
         lm_head = getattr(model, "lm_head", None)
@@ -472,8 +474,7 @@ class Dsv41DraftRuntime:
             if not (hasattr(self, "tail_lm_b") and hasattr(self, "tail_lm_sb")):
                 return None
         elif (
-            not self.enable_draft_mb
-            or self.tail_lm_b_mx4 is None
+            self.tail_lm_b_mx4 is None
             or not getattr(self.reducer, "has_mb64", False)
         ):
             return None
@@ -509,7 +510,6 @@ class Dsv41DraftRuntime:
             or not swa_pt_full.is_contiguous()
             or int(swa_pt_full.shape[0]) < bs
             or pool is None
-            or (not use_sb and any(ent.get("mb_w_ptrs") is None for ent in self.stage_entries))
         ):
             if self.rank == 0:
                 logger.warning(
@@ -660,6 +660,7 @@ class Dsv41DraftRuntime:
                     sync_all=sync_all,
                 )
         else:
+            self._ensure_mb_resources()
             for s_idx, ent in enumerate(self.stage_entries):
                 ori_kv = pool.get_swa_buffer(ent["layer_id"]).view(torch.uint8)
                 ori_kv_layers.append(ori_kv)
@@ -676,12 +677,14 @@ class Dsv41DraftRuntime:
                     eps=ent["eps"], hc_eps=ent["hc_eps"], hc_rms_eps=ent["hc_rms_eps"],
                     hc_rounds=ent["hc_rounds"], rank=rank, flags=af, windows=windows, device=self.device,
                 )
-                wp = ent["mb_w_ptrs"]
+                fv = ent["ffn_v"]
+                expert = self._mb_experts[s_idx]
                 temp, scale, ffn_eps, ffn_rms = ent["ffn_scalars"]
                 m_desc = dn.build_moe_mb_desc_u64(
-                    gate=wp[0], bias=wp[1], shup=wp[2], shdown=wp[3],
-                    b=wp[4], sb=wp[5], db=wp[6], dsb=wp[7], mx4_table=wp[8],
-                    fn_dual=wp[9], hc_base=wp[10], hc_scale=wp[11], hc_norm=wp[12],
+                    gate=fv["gate"], bias=fv["bias"], shup=fv["shup"], shdown=fv["shdown"],
+                    b=expert["b"], sb=expert["sb"], db=expert["db"], dsb=expert["dsb"],
+                    mx4_table=fv["table"], fn_dual=expert["fn_dual"],
+                    hc_base=fv["base"], hc_scale=fv["scale"], hc_norm=fv["norm"],
                     out_bf16=self.mb_moe_out_bf16, next_post=self.mb_moe_next_post, next_comb=self.mb_moe_next_comb,
                     ws_a_task=self.mb_moe_ws_a, ws_sa_task=self.mb_moe_ws_sa,
                     rows=t, rank=rank, flags=mf, temp=temp, scale=scale, eps=ffn_eps, rms=ffn_rms,
