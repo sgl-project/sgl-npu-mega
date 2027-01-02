@@ -79,26 +79,40 @@ class BuildPyWithAscendc(build_py):
                 stacklevel=2,
             )
             return
-        _, so_src, kernels_src = payload
+        home, so_src, kernels_src = payload
         dest = Path(self.build_lib) / "sgl_npu_mega" / "operators" / "runtime"
         kernels_dest = dest / "kernels"
         kernels_dest.mkdir(parents=True, exist_ok=True)
         shutil.copy2(so_src, dest / PAYLOAD_SO_NAME)
 
+        enabled_file = home / "enabled_kernels.txt"
+        enabled = (
+            [line.strip() for line in enabled_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+            if enabled_file.is_file()
+            else None
+        )
         manifest: dict[str, str] = {}
         if kernels_src and kernels_src.is_dir():
-            flat = sorted(kernels_src.glob("*.o"))
-            if flat:
-                for obj in flat:
+            if enabled is not None:
+                for name in enabled:
+                    obj = kernels_src / f"{name}.o"
+                    if not obj.is_file():
+                        raise FileNotFoundError(f"Enabled kernel object not found: {obj}")
                     shutil.copy2(obj, kernels_dest / obj.name)
-                    manifest[obj.stem] = f"kernels/{obj.name}"
+                    manifest[name] = f"kernels/{obj.name}"
             else:
-                for op_dir in sorted(kernels_src.iterdir()):
-                    if not op_dir.is_dir():
-                        continue
-                    for obj in sorted(op_dir.glob("*.o")):
+                flat = sorted(kernels_src.glob("*.o"))
+                if flat:
+                    for obj in flat:
                         shutil.copy2(obj, kernels_dest / obj.name)
                         manifest[obj.stem] = f"kernels/{obj.name}"
+                else:
+                    for op_dir in sorted(kernels_src.iterdir()):
+                        if not op_dir.is_dir():
+                            continue
+                        for obj in sorted(op_dir.glob("*.o")):
+                            shutil.copy2(obj, kernels_dest / obj.name)
+                            manifest[obj.stem] = f"kernels/{obj.name}"
         if not manifest:
             raise FileNotFoundError(f"No kernel .o files next to {kernels_src}")
 

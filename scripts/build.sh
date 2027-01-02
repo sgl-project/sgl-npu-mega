@@ -26,7 +26,7 @@ export PATH
 # shellcheck disable=SC1091
 source "$root/scripts/set_env.sh"
 : "${ASCEND_TOOLKIT_HOME:?source scripts/set_env.sh first}"
-export ENABLE_PLATFORM_A5=ON ENABLE_PLATFORM_A3=OFF
+export ENABLE_PLATFORM_A3=OFF
 export ENABLE_PRE_DISPATCH=${ENABLE_PRE_DISPATCH:-ON}
 export PIP_DISABLE_PIP_VERSION_CHECK=${PIP_DISABLE_PIP_VERSION_CHECK:-1}
 # CMake installs here. Not exported: setup.py already defaults to this
@@ -42,13 +42,18 @@ fi
 cmake -S "$root" -B "$root/build" -DCMAKE_BUILD_TYPE=Release -DAICORE_ARCH=c310 \
     -DPython3_EXECUTABLE="$python"
 cmake --build "$root/build" --parallel "${JOBS:-8}"
-# Refresh the installed kernel list when operators are removed between builds.
-rm -rf "$operator_home/kernels"
+# Preserve precompiled objects when kernel compilation is disabled.
+if ! grep -Eiq '^BUILD_KERNELS:BOOL=(OFF|FALSE|0|NO|N|IGNORE|NOTFOUND|.*-NOTFOUND|)$' "$root/build/CMakeCache.txt"; then
+    rm -rf "$operator_home/kernels"
+fi
 cmake --install "$root/build"
 # libmega / libaicpu_manager now come from the bladert wheel, not from this build.
-for path in ascendc_ops.so kernels/moe_init_routing.o kernels/pack_scatter_dsa_c8_kv.o; do
-    test -s "$operator_home/$path" || { echo "Missing $operator_home/$path" >&2; exit 1; }
-done
+test -s "$operator_home/ascendc_ops.so" || { echo "Missing $operator_home/ascendc_ops.so" >&2; exit 1; }
+test -s "$operator_home/enabled_kernels.txt" || { echo "Missing $operator_home/enabled_kernels.txt" >&2; exit 1; }
+while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+    test -s "$operator_home/kernels/${name}.o" || { echo "Missing $operator_home/kernels/${name}.o" >&2; exit 1; }
+done < "$operator_home/enabled_kernels.txt"
 wheels=$(mktemp -d)
 trap 'rm -rf "$wheels"' EXIT
 wheel_args=(--no-build-isolation --no-deps)
@@ -61,9 +66,12 @@ if [[ "$no_install" -eq 0 ]]; then
     (cd "$wheels" && env -u PYTHONPATH \
         "$python" -m pip install --force-reinstall --no-deps "$wheels"/*.whl)
     # Import from the wheel only (no dev-tree PYTHONPATH or operator-home environment override).
-    (cd "$wheels" && env -u PYTHONPATH -u MEGA_KERNEL_HOME "$python" -c '
+    (cd "$wheels" && env -u PYTHONPATH -u MEGA_KERNEL_HOME \
+        ENABLED_KERNELS_FILE="$operator_home/enabled_kernels.txt" "$python" -c '
 import importlib.util
 import json
+import os
+from pathlib import Path
 from bladert.graph.constants import operator_home
 from bladert.graph.native import load_native
 load_native()
@@ -71,29 +79,26 @@ import sgl_npu_mega.paths as paths
 payload = paths.packaged_ascendc_root()
 assert payload, "wheel missing sgl_npu_mega/operators/runtime"
 home = paths.ensure_operator_home()
-assert operator_home() == home, (
-    f"operator_home()={operator_home()} != {home}"
-)
+assert operator_home() == home, f"operator_home()={operator_home()} != {home}"
 so_path = paths.ascendc_payload_so()
-assert so_path.name == paths.PAYLOAD_SO_NAME, (
-    f"payload library is {so_path.name}, expected {paths.PAYLOAD_SO_NAME}"
-)
-assert so_path.parent in (home, home / "lib"), (
-    f"{paths.PAYLOAD_SO_NAME}={so_path} does not belong to operator home {home}"
-)
+assert so_path.name == paths.PAYLOAD_SO_NAME and so_path.parent in (home, home / "lib")
 manifest = json.loads((payload / "artifacts.json").read_text())
-assert manifest.get("operator_so") == paths.PAYLOAD_SO_NAME.removesuffix(".so"), (
-    f"artifacts.json operator_so={manifest.get('operator_so')!r} does not name the payload library"
-)
-for name in ("moe_init_routing", "pack_scatter_dsa_c8_kv"):
-    assert name in manifest.get("kernels", {}), (
-        f"wheel payload is missing the {name} kernel"
-    )
-from sgl_npu_mega import operators
+assert manifest.get("operator_so") == paths.PAYLOAD_SO_NAME.removesuffix(".so")
+enabled_kernels = [
+    line.strip() for line in Path(os.environ["ENABLED_KERNELS_FILE"]).read_text().splitlines() if line.strip()
+]
+assert enabled_kernels and set(manifest["kernels"]) == set(enabled_kernels), "Wheel and CMake kernel lists differ"
+from sgl_npu_mega.operators import TORCH_CAPTURE
+assert TORCH_CAPTURE, "Native capture operators failed to register"
 from sgl_npu_mega.operators.ascendc import _payload
-assert _payload.ASCENDC_OPS is not None, "ascendc_ops.so failed to load from the installed wheel"
+assert _payload.has_kernels(*enabled_kernels), "AscendC payload failed to load or lacks kernel objects"
 if importlib.util.find_spec("sglang") is not None:
-    from sgl_npu_mega.integration.graph_backend import MegaGraphBackend
+    from sgl_npu_mega.integration.supported_models import SUPPORTED_MODELS
+    for architecture, provider in SUPPORTED_MODELS.items():
+        module, attr = provider.spec_path.split(":", 1)
+        spec = getattr(importlib.import_module(module), attr)
+        role = "nextn" if architecture.endswith("NextN") else "target"
+        assert spec is not None and spec.role == role, f"Invalid {role} spec for {architecture}"
 from sgl_npu_mega.models.glm52.adapter import Target, NextN
 ')
 fi

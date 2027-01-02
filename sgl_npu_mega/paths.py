@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import platform
 from functools import lru_cache
 from pathlib import Path
 
@@ -120,3 +122,27 @@ def ensure_operator_home() -> Path:
         set_operator_home(home)
         declare_operator_objects(home)
     return home
+
+
+def compiler_arch_prefix() -> str:
+    """Resolve the CANN host directory for JIT compilation."""
+    env_arch = os.environ.get('ARCH_PREFIX', '').strip()
+    if env_arch:
+        return env_arch
+    return 'aarch64-linux' if platform.machine().lower() in ('aarch64', 'arm64') else 'x86_64-linux'
+
+
+def compiler_environment() -> dict[str, str]:
+    """Avoid preloading capture libraries into the device compiler."""
+    environment = dict(os.environ)
+    preloaded = environment.pop('LD_PRELOAD', '').replace(' ', ':').split(':')
+    preloaded = [lib for lib in preloaded if lib and Path(lib).name not in ('libmk_capture.so', 'libmega.so')]
+    if preloaded:
+        environment['LD_PRELOAD'] = ':'.join(preloaded)
+    return environment
+
+
+def active_toolkit_root() -> str:
+    """Find the active CANN installation for capability checks."""
+    root = os.getenv("ASCEND_HOME_PATH", "").strip() or os.getenv("ASCEND_TOOLKIT_HOME", "").strip()
+    return os.path.expanduser(root) if root else ""

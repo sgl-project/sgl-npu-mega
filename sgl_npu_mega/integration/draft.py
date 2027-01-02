@@ -1,12 +1,15 @@
 """Select a fused draft session or run MK steps inside the SGLang draft loop."""
 
+import logging
 from contextvars import ContextVar
 from functools import partial, wraps
 
 from sglang.srt.speculative.eagle_megakernel import EagleDraftRuntime
 
 from .policy import is_plain_greedy, window_fits
-from .routing import all_admit
+from .routing import admit_replay, all_admit
+
+logger = logging.getLogger(__name__)
 
 
 def replicated_draft_decline(npu_binding, batch, forward_batch):
@@ -54,6 +57,13 @@ class NpuEagleDraftRuntime(EagleDraftRuntime):
         self.worker = worker
         self.npu_binding = npu_binding
         self._prepared_batch = None
+        bridge = getattr(npu_binding, "bridge", None)
+        factory = getattr(type(bridge), "fused_draft_admission", None)
+        self._admission = (
+            factory(bridge, worker, npu_binding)
+            if factory is not None and npu_binding.draft_mode == "fused"
+            else None
+        )
         if npu_binding.draft_mode == "stepwise":
             _install_forward_dispatch(worker)
             if npu_binding.pd_decode:
@@ -85,28 +95,36 @@ class NpuEagleDraftRuntime(EagleDraftRuntime):
 
     def bind_draft_graphs(self, runner):
         """Use the host's live batch before it is padded for graph replay."""
+        admission = self._admission
+        if admission is not None:
+            admission.bind(runner, _host_capture_active)
         stock_can_run = runner.can_run_graph
         # A second wrapper would repeat admission and possibly a TP vote.
         owner = getattr(stock_can_run, "_npu_mk_runtime", None)
+        binding = self.npu_binding
+        if binding.draft_mode == "stepwise":
+            _install_forward_dispatch(self.worker)
+            _skip_native_metadata_for_mk(
+                runner.draft_attn_backend, self.worker.draft_runner
+            )
         if owner is self:
             return super().bind_draft_graphs(runner)
         if isinstance(owner, NpuEagleDraftRuntime):
             stock_can_run = stock_can_run.__wrapped__
-        binding = self.npu_binding
-        if binding.draft_mode == "stepwise":
-            _skip_native_metadata_for_mk(
-                runner.draft_attn_backend, self.worker.draft_runner
-            )
 
         @wraps(stock_can_run)
         def can_run_graph(forward_batch):
+            if admission is not None:
+                admission.clear_candidate(forward_batch)
             if binding.draft_mode == "stepwise" and self._prepare_stepwise(
                 runner, runner.backend, forward_batch
             ):
                 # The stock worker runs its Python loop for this round.
                 return False
             can_run = stock_can_run(forward_batch)
-            if binding.draft_mode == "fused":
+            if admission is not None:
+                admission.remember_candidate(runner, forward_batch)
+            elif binding.draft_mode == "fused":
                 vars(forward_batch).pop("_npu_mk_draft_graph", None)
                 self._prepared_batch = forward_batch
             return can_run
@@ -117,6 +135,11 @@ class NpuEagleDraftRuntime(EagleDraftRuntime):
 
     def begin_draft_round(self, *, runner, batch, draft_input, active=True):
         """Select the fused session before any rank enters the replay branch."""
+        if self._admission is not None:
+            return self._admission.deliver_candidate(
+                runner, batch, draft_input, active, self._select_fused
+            )
+
         forward_batch = self._prepared_batch
         self._prepared_batch = None
         binding = self.npu_binding
@@ -135,40 +158,48 @@ class NpuEagleDraftRuntime(EagleDraftRuntime):
         ):
             return
 
-        graph = None
+        shape_key, graph = self._select_fused(
+            runner, backend, batch, draft_input, forward_batch, active
+        )
+        if vote_mode != "replicated" and not all_admit(graph is not None):
+            return
+        if graph is not None:
+            forward_batch._npu_mk_draft_graph = (backend, shape_key, graph)
+
+    def _select_fused(self, runner, backend, batch, draft_input, forward_batch, active):
+        binding = self.npu_binding
         shape_key = None
+        graph = None
         if (
             active
             and forward_batch is not None
             and forward_batch.spec_info is draft_input
             and not forward_batch.forward_mode.is_idle()
-            and forward_batch.batch_size in runner.capture_bs
             and can_decode(binding, batch, forward_batch, self.worker.hot_token_id)
             and (
                 not binding.pd_decode
-                or _pd_draft_kv_ready(batch.reqs, forward_batch.batch_size)
+                or _pd_draft_kv_ready(getattr(batch, "reqs", None) or (), forward_batch.batch_size)
             )
         ):
-            shape_key = _draft_shape_key(runner, forward_batch)
-            short = binding.bridge.can_use_short_context(
-                forward_batch,
-                "draft_decode",
-                steps=binding.steps,
-                seq_lens=batch.seq_lens_cpu,
-            )
-            graph = backend.get_draft_graph(shape_key, short=short)
-            matches_seed = getattr(backend, "draft_graph_matches_seed_topk", None)
-            if (
-                graph is not None
-                and matches_seed is not None
-                and not matches_seed(shape_key, graph, forward_batch)
-            ):
-                graph = None
+            padded_bs = _resolve_draft_bucket(runner, forward_batch.batch_size, binding.bridge)
+            if padded_bs is not None:
+                shape_key = _draft_shape_key(runner, forward_batch, bs=padded_bs)
+                short = binding.bridge.can_use_short_context(
+                    forward_batch,
+                    "draft_decode",
+                    steps=binding.steps,
+                    seq_lens=batch.seq_lens_cpu,
+                )
+                graph = backend.get_draft_graph(shape_key, short=short)
+                matches_seed = getattr(backend, "draft_graph_matches_seed_topk", None)
+                if (
+                    graph is not None
+                    and matches_seed is not None
+                    and not matches_seed(shape_key, graph, forward_batch)
+                ):
+                    graph = None
 
-        if vote_mode != "replicated" and not all_admit(graph is not None):
-            return
-        if graph is not None:
-            forward_batch._npu_mk_draft_graph = (backend, shape_key, graph)
+        return shape_key, graph
 
     def _prepare_stepwise(self, runner, backend, forward_batch):
         """Select one step session for the stock loop, including eager rounds."""
@@ -180,29 +211,58 @@ class NpuEagleDraftRuntime(EagleDraftRuntime):
         ):
             return False
         model_runner = self.worker.draft_runner
+        error = None
+        shape_key = None
         unit = None
-        if (
-            forward_batch.batch_size in runner.capture_bs
-            and (
-                not binding.pd_decode
-                or _pd_draft_kv_ready(self._pd_requests.get(), forward_batch.batch_size)
-            )
-            and _can_run_stepwise_draft(binding, forward_batch)
-        ):
-            unit = backend.get_draft_step_graph(_draft_shape_key(runner, forward_batch))
-
-        if binding.vote_mode != "replicated" and not all_admit(unit is not None):
+        try:
+            if (
+                (
+                    not binding.pd_decode
+                    or _pd_draft_kv_ready(self._pd_requests.get(), forward_batch.batch_size)
+                )
+                and _can_run_stepwise_draft(binding, forward_batch)
+            ):
+                padded_bs = _resolve_draft_bucket(runner, forward_batch.batch_size, binding.bridge)
+                if padded_bs is not None:
+                    shape_key = _draft_shape_key(runner, forward_batch, bs=padded_bs)
+                    unit = backend.get_draft_step_graph(shape_key)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            unit, error = None, exc
+        vote_mode = "always" if binding.pd_decode else binding.vote_mode
+        if not admit_replay(vote_mode, unit is not None, error):
             return False
         if unit is None:
             return False
         forward_batch._npu_mk_draft_step = partial(
-            _run_step, model_runner, backend=backend, unit=unit
+            _run_step, model_runner, backend=backend, unit=unit, shape_key=shape_key
         )
         return True
 
 
-def _draft_shape_key(runner, forward_batch):
-    size = forward_batch.batch_size
+def _resolve_draft_bucket(runner, raw_bs: int, bridge) -> int | None:
+    """Resolve ``raw_bs`` to a captured draft bucket, allowing SGLang padding."""
+    capture_bs = getattr(runner, "capture_bs", ())
+    if not capture_bs or raw_bs < 1:
+        return None
+    if raw_bs in capture_bs:
+        return raw_bs
+    if not getattr(type(bridge), "supports_draft_padding", False):
+        return None
+    if getattr(runner, "disable_padding", False) or not getattr(runner, "enable_padding", True):
+        return None
+    if raw_bs > max(capture_bs):
+        return None
+    pad_fn = getattr(runner, "_pad_to_bucket", None)
+    if callable(pad_fn):
+        try:
+            return int(pad_fn(raw_bs, capture_bs))
+        except (ValueError, AssertionError, TypeError):
+            return None
+    return min((int(b) for b in capture_bs if b >= raw_bs), default=None)
+
+
+def _draft_shape_key(runner, forward_batch, *, bs: int | None = None):
+    size = forward_batch.batch_size if bs is None else bs
     return runner._make_graph_key(
         size,
         variant_label=runner._sampling_variant(forward_batch),
@@ -216,7 +276,7 @@ def can_decode(npu_binding, batch, forward_batch, hot_token_id):
         npu_binding.bridge.supports_batch_layout(
             forward_batch, "draft_decode", steps=npu_binding.steps
         )
-        and len(batch.reqs) == forward_batch.batch_size
+        and len(getattr(batch, "reqs", None) or ()) == forward_batch.batch_size
         and is_plain_greedy(batch)
         and hot_token_id is None
         and window_fits(
@@ -228,20 +288,23 @@ def can_decode(npu_binding, batch, forward_batch, hot_token_id):
     )
 
 
+def _host_capture_active() -> bool:
+    try:
+        import torch
+        from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
+
+        probe = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
+        return get_is_capture_mode() or (probe is not None and probe())
+    except (ImportError, AttributeError, RuntimeError):
+        return True
+
+
 def _can_run_stepwise_draft(binding, forward_batch) -> bool:
     """Check whether the whole round can use a single-step graph."""
-    size = forward_batch.batch_size
-    if not forward_batch.forward_mode.is_decode() or size < 1:
+    if not forward_batch.forward_mode.is_decode() or forward_batch.batch_size < 1:
         return False
-
-    import torch
-    from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
-
-    # SGLang also runs warmup forwards before the native device capture starts.
-    probe = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
-    if get_is_capture_mode() or (probe is not None and probe()):
+    if _host_capture_active():
         return False
-
     return (
         binding.bridge.supports_batch_layout(
             forward_batch, "draft_decode_step", steps=binding.steps
@@ -262,27 +325,34 @@ def _install_forward_dispatch(worker):
     draft_runner = worker.draft_runner
     stock_loop = worker.draft_forward
     stock_forward = draft_runner.forward
+    selected_forward = getattr(stock_loop, "_npu_mk_selected_forward", None)
     if (
         getattr(stock_loop, "_npu_mk_stepwise_dispatch", False) is True
         and getattr(stock_forward, "_npu_mk_stepwise_dispatch", False) is True
+        and getattr(stock_forward, "_npu_mk_selected_forward", None) is selected_forward
     ):
         return
-    if getattr(stock_loop, "_npu_mk_stepwise_dispatch", False) is True:
-        stock_loop = stock_loop.__wrapped__
+    if not isinstance(selected_forward, ContextVar):
+        if getattr(stock_loop, "_npu_mk_stepwise_dispatch", False) is True:
+            stock_loop = stock_loop.__wrapped__
+        selected_forward = ContextVar("npu_mk_draft_step_forward", default=None)
+
+        @wraps(stock_loop)
+        def draft_forward(forward_batch, *args, **kwargs):
+            step = vars(forward_batch).pop("_npu_mk_draft_step", None)
+            if step is None:
+                return stock_loop(forward_batch, *args, **kwargs)
+            token = selected_forward.set((forward_batch, step))
+            try:
+                return stock_loop(forward_batch, *args, **kwargs)
+            finally:
+                selected_forward.reset(token)
+
+        draft_forward._npu_mk_stepwise_dispatch = True
+        draft_forward._npu_mk_selected_forward = selected_forward
+        worker.draft_forward = draft_forward
     if getattr(stock_forward, "_npu_mk_stepwise_dispatch", False) is True:
         stock_forward = stock_forward.__wrapped__
-    selected_forward = ContextVar("npu_mk_draft_step_forward", default=None)
-
-    @wraps(stock_loop)
-    def draft_forward(forward_batch, *args, **kwargs):
-        step = vars(forward_batch).pop("_npu_mk_draft_step", None)
-        if step is None:
-            return stock_loop(forward_batch, *args, **kwargs)
-        token = selected_forward.set((forward_batch, step))
-        try:
-            return stock_loop(forward_batch, *args, **kwargs)
-        finally:
-            selected_forward.reset(token)
 
     @wraps(stock_forward)
     def forward(forward_batch, *args, **kwargs):
@@ -293,9 +363,8 @@ def _install_forward_dispatch(worker):
             )
         return stock_forward(forward_batch, *args, **kwargs)
 
-    draft_forward._npu_mk_stepwise_dispatch = True
     forward._npu_mk_stepwise_dispatch = True
-    worker.draft_forward = draft_forward
+    forward._npu_mk_selected_forward = selected_forward
     draft_runner.forward = forward
 
 
@@ -303,27 +372,29 @@ def _skip_native_metadata_for_mk(attention_backend, draft_runner):
     """The recorded MK steps stage their own attention inputs."""
     stock_init = attention_backend.init_forward_metadata
     if getattr(stock_init, "_npu_mk_stepwise", False) is True:
+        stock_init._npu_mk_draft_runner = draft_runner
         return
 
     @wraps(stock_init)
     def init_forward_metadata(forward_batch):
         if (
             getattr(forward_batch, "_npu_mk_draft_step", None) is not None
-            and draft_runner.canary_manager is None
+            and init_forward_metadata._npu_mk_draft_runner.canary_manager is None
         ):
             return
         return stock_init(forward_batch)
 
     init_forward_metadata._npu_mk_stepwise = True
+    init_forward_metadata._npu_mk_draft_runner = draft_runner
     attention_backend.init_forward_metadata = init_forward_metadata
 
 
-def _run_step(model_runner, forward_batch, backend, unit):
+def _run_step(model_runner, forward_batch, backend, unit, *, shape_key=None):
     """Replay one MK draft step and hand logits back to SGLang's sampler."""
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 
     model = model_runner.model
-    hidden = backend.execute_draft_step(unit, forward_batch)
+    hidden = backend.execute_draft_step(unit, forward_batch, shape_key=shape_key)
     logits = model.logits_processor(
         forward_batch.input_ids, hidden, model.lm_head, forward_batch, None
     )

@@ -37,6 +37,7 @@ ConcatD = a5_op('ConcatD', {  # pylint: disable=invalid-name
 }, core_num=8, torch_attributes=('concat_dim', 'N'), variants=(
     ({'left_width': 512, 'right_width': 64}, _CONCAT_MIXED_WIDTH),
     ({'row': range(14, 33), 'left_width': 6144, 'right_width': 6144}, _CONCAT_PURE_COPY),
+    ({'row': range(14, 129), 'left_width': 4096, 'right_width': 4096}, _CONCAT_MIXED_WIDTH),
 ))
 
 class _CatDispatch:

@@ -5,14 +5,19 @@ Set ``SGLANG_NPU_MEGA_HOST_CONTRACT=1`` to fail instead of skip when host NPU ho
 
 import ast
 import importlib
+import inspect
 import json
 import os
 import sys
 import unittest
+from dataclasses import fields
+from functools import wraps
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
+
+from tests.unit._fixtures import patch_modules, require_modules
 
 ROOT = Path(__file__).resolve().parents[2]
 HOST_MODULES = {
@@ -67,7 +72,7 @@ HOST_PRIVATE_SOURCE = {
     "sglang.srt.arg_groups.model_override_base": ("server_args._model_config",),
 }
 BLADERT_PRIVATE = {
-    "bladert.graph.compile.runtime.MegakernelRuntime": ("_run_with_static_tuning",),
+    "bladert.graph.compile.runtime.MegakernelRuntime": ("_run_with_static_tuning", "run_with_static_tuning"),
     "bladert.graph.capture.dag.MegaCapture": (),
 }
 HOST_CLASS_ATTRS = {
@@ -141,6 +146,8 @@ class PluginSurfaceTests(unittest.TestCase):
             {
                 "GlmMoeDsaForCausalLM": "sgl_npu_mega.models.glm52.spec:TARGET",
                 "GlmMoeDsaForCausalLMNextN": "sgl_npu_mega.models.glm52.spec:NEXTN",
+                "Glm5NextForConditionalGeneration": "sgl_npu_mega.models.glm53_flash.glm53_flash_spec:TARGET",
+                "Glm5NextForConditionalGenerationNextN": "sgl_npu_mega.models.glm53_flash.glm53_flash_spec:NEXTN",
                 "ExampleTarget": "example.spec:TARGET",
             },
         )
@@ -155,47 +162,207 @@ class PluginSurfaceTests(unittest.TestCase):
             arg_gate._failures(cfg)
         check.assert_called_once_with(cfg, constraints=provider.constraints)
 
-    def test_binding_audit_is_optional(self):
-        import torch
+    def _binding_module(self):
+        require_modules("torch")
         from sgl_npu_mega import integration
 
-        host = {m: Mock() for m in (
-            "sglang.kernels.plugin_kernels.npu.spec", "sglang.srt.environ",
-            "sglang.srt.model_executor.runner.decode_cuda_graph_runner",
-            "sglang.srt.runtime_context", "sglang.srt.speculative.eagle_draft_cuda_graph_runner",
-        )}
-        with patch.dict(vars(integration)), patch.dict(sys.modules, host):
-            from sgl_npu_mega.integration import binding
+        host = {
+            "sglang.kernels.plugin_kernels.npu.spec": Mock(),
+            "sglang.srt.environ": Mock(),
+            "sglang.srt.model_executor.runner.decode_cuda_graph_runner": Mock(),
+            "sglang.srt.runtime_context": Mock(),
+            "sglang.srt.speculative.eagle_draft_cuda_graph_runner": Mock(),
+        }
+        mod_name = "sgl_npu_mega.integration.binding"
+        saved_mod = sys.modules.get(mod_name)
+        saved_attr = getattr(integration, "binding", None)
+
+        def _restore():
+            if saved_mod is None:
+                sys.modules.pop(mod_name, None)
+            else:
+                sys.modules[mod_name] = saved_mod
+            if saved_attr is None:
+                vars(integration).pop("binding", None)
+            else:
+                setattr(integration, "binding", saved_attr)
+
+        self.addCleanup(_restore)
+        with patch.dict(vars(integration)), patch_modules(host):
+            sys.modules.pop(mod_name, None)
+            return importlib.import_module(mod_name)
+
+    def test_binding_rolls_back_peer_and_gather_failures(self):
+        binding = self._binding_module()
+        import torch
+
+        model = torch.nn.Linear(2, 2)
+        b = binding.Binding("target", "stepwise", 5, Mock(), build_runtime=Mock(), constraints=Mock())
+        b.audit, b._write_audit = True, Mock()
+
+        def peer_failure(outcomes, local, *, group):
+            outcomes[:] = [local, "peer OOM"]
+
+        with (patch.object(binding, "check_tp_routing", return_value=(object(), 2)),
+              patch.object(binding, "get_parallel", side_effect=AssertionError("TP group queried twice")),
+              patch.object(torch.distributed, "all_gather_object") as gather):
+            for failure in (peer_failure, RuntimeError("gather failed")):
+                gather.side_effect = failure
+                with self.assertRaisesRegex(RuntimeError, "peer OOM|gather failed"):
+                    b.build(model)
+                self.assertIsNone(b.runtime)
+                self.assertFalse(hasattr(model, "_derived_weight_cache_error"))
+        b._write_audit.assert_not_called()
+
+    def test_binding_audit_and_buffer_storage_guard(self):
+        binding = self._binding_module()
+        import torch
 
         bridge = NS(binding_layout=Mock(return_value={"model": "example"}))
         with (
             TemporaryDirectory() as directory,
             patch.dict(os.environ, MK_AUDIT_DIR=directory),
-            patch.object(binding, "check_tp_routing"),
+            patch.object(binding, "check_tp_routing", return_value=(object(), 1)),
             patch.object(binding, "get_parallel", return_value=NS(tp_rank=2)),
         ):
-            provider = binding.Binding("target", "stepwise", 7, object(), build_runtime=Mock(), constraints=Mock())
+            provider = binding.Binding(
+                "target", "stepwise", 7, object(), build_runtime=Mock(), constraints=Mock()
+            )
             model = torch.nn.Linear(2, 2)
             provider.build(model)
             self.assertFalse(list(Path(directory).iterdir()))
+
             provider.bridge = bridge
             provider.build(model)
-            self.assertEqual(json.loads((Path(directory) / "tp2/bind-target.json").read_text()), {"model": "example"})
+            bridge.binding_layout.assert_called_once_with(provider.runtime)
+            self.assertEqual(
+                json.loads((Path(directory) / "tp2/bind-target.json").read_text()),
+                {"model": "example"},
+            )
+
+            bridge.binding_layout.side_effect = OSError("audit failed")
+            with self.assertLogs("sgl_npu_mega.integration.binding", "ERROR"):
+                provider.build(model)
+            self.assertIs(provider.runtime, provider._build_runtime.return_value)
+
+            model.register_buffer("workspace", torch.zeros(1), persistent=False)
+            del model._derived_weight_cache_error
+
+            def move_workspace(loaded, *, draft):
+                self.assertFalse(draft)
+                loaded.workspace = loaded.workspace.clone()
+                return object()
+
+            provider._build_runtime = move_workspace
+            with self.assertRaisesRegex(RuntimeError, "workspace:"):
+                provider.build(model)
+            self.assertIsNone(provider.runtime)
+            self.assertFalse(hasattr(model, "_derived_weight_cache_error"))
+
+def missing_host_modules(module_names=HOST_MODULES) -> list[str]:
+    """The host modules that cannot be imported here, each with its reason."""
+    missing = []
+    for module_name in module_names:
+        try:
+            importlib.import_module(module_name)
+        except Exception as exc:  # not installed, or a build that breaks on import
+            missing.append(f"{module_name} ({type(exc).__name__}: {exc})")
+    return missing
 
 
 class HostContractTests(unittest.TestCase):
+    """Runs wherever the host SGLang build with the NPU hooks is importable."""
+
     def setUp(self):
-        missing = []
-        for mod in HOST_MODULES:
-            try:
-                importlib.import_module(mod)
-            except Exception as exc:
-                missing.append(f"{mod} ({type(exc).__name__}: {exc})")
-        if missing:
-            reason = "host modules unavailable: " + "; ".join(missing)
-            if os.environ.get("SGLANG_NPU_MEGA_HOST_CONTRACT") == "1":
-                self.fail(reason)
-            self.skipTest(reason)
+        self.require_modules(HOST_MODULES)
+
+    def require_modules(self, module_names):
+        missing = missing_host_modules(module_names)
+        if not missing:
+            return
+        reason = "host modules are not importable here: " + "; ".join(missing)
+        if os.environ.get("SGLANG_NPU_MEGA_HOST_CONTRACT") == "1":
+            self.fail(reason)
+        self.skipTest(reason)
+
+    def test_glm53_flash_host_verify_output(self):
+        """Verify full FP32 Verify logits output matches the host SGLang logits ABI with an isolated wrapper shell."""
+        import torch
+        from sgl_npu_mega.models.glm53_flash.glm53_flash_model import Glm53FlashMegaModel
+        from sgl_npu_mega.models.glm53_flash.glm53_flash_target_graph import publish_verify_output
+
+        weight = torch.arange(32, dtype=torch.bfloat16).reshape(8, 4)
+        hidden = torch.arange(24, dtype=torch.bfloat16).reshape(6, 4)
+        model = Glm53FlashMegaModel(
+            layers=(), final_norm_weight=torch.ones(4), final_norm_eps=1e-5, final_norm_bias=None,
+            lm_head_weight=weight, tp_sum=None, tp_size=1, tp_group_name=None, valid_vocab_size=8,
+        )
+        out = model._lm_head(None, None, hidden)
+        self.assertIs(publish_verify_output(out), out)
+        self.assertIs(out.hidden_states, hidden)
+        self.assertTrue(torch.equal(out.next_token_logits, torch.nn.functional.linear(hidden, weight).float()))
+        published = publish_verify_output(out, copy_output=lambda _k, t: t.clone(), shape_key=1)
+        self.assertIsNot(out, published)
+        self.assertIsNot(published.next_token_logits, out.next_token_logits)
+        self.assertTrue(torch.equal(published.next_token_logits, out.next_token_logits))
+
+    def test_preparation_and_draft_protocol(self):
+        from sgl_npu_mega.integration.binding import Binding
+
+        spec = importlib.import_module("sglang.kernels.plugin_kernels.npu.spec")
+        mode_fields = {"mode", "draft_mode"}.intersection(spec.NpuBinding.__annotations__)
+        self.assertTrue(mode_fields, "NpuBinding must declare mode or draft_mode")
+        binding = Binding("nextn", "fused", 5, Mock(), constraints=Mock())
+        for name in mode_fields:
+            self.assertEqual(getattr(binding, name), "fused")
+        self.assertLessEqual({"model", "token_to_kv_pool", "physical_slots"}, {f.name for f in fields(spec.PreparationView)})
+        for method in ("build", "graph_backend"):
+            self.assertTrue(callable(getattr(spec.NpuBinding, method)))
+
+    def test_draft_host_metadata_and_replay_contract(self):
+        """Verify signatures and metadata fields of SGLang Draft runner and Ascend DSA backend."""
+        runner_mod = "sglang.srt.speculative.eagle_draft_cuda_graph_runner"
+        dsa_mod = "sglang.srt.hardware_backend.npu.attention.ascend_dsa_backend"
+        self.require_modules((runner_mod, dsa_mod))
+
+        runner = importlib.import_module(runner_mod).EAGLEDraftCudaGraphRunner
+        for attr in ("execute", "_replay_graph", "_make_graph_key", "_sampling_variant", "_resolve_attention_variant", "_pad_to_bucket"):
+            self.assertTrue(hasattr(runner, attr), f"EAGLEDraftCudaGraphRunner.{attr} is missing")
+
+        dsa = importlib.import_module(dsa_mod)
+        draft_backend = dsa.AscendDSAAttnMultiStepDraftBackend
+        self.assertIs(draft_backend.backend_cls, dsa.AscendDSAAttnBackend)
+        for backend in (draft_backend, dsa.AscendDSAAttnBackend):
+            sig = inspect.signature(backend.init_forward_metadata_out_graph)
+            sig.bind(object(), object())
+            sig.bind(object(), object(), in_capture=True)
+            self.assertIs(sig.parameters["in_capture"].default, False)
+        self.assertLessEqual(
+            {"block_tables", "actual_seq_lengths_q", "actual_seq_lengths_kv", "seq_lens_cpu_int",
+             "seq_lens", "page_size", "cache_lens_int32", "real_page_table"},
+            {field.name for field in fields(dsa.AscendDSAForwardMetadata)},
+        )
+
+    def test_glm53_flash_private_host_attributes_contract(self):
+        """Verify private host attributes referenced by GLM-5.3-Flash exist in the served SGLang build."""
+        npu = "sglang.srt.hardware_backend.npu"
+        targets = (
+            ("sglang.srt.models.deepseek_nextn", "DeepseekModelNextN", "_project_with_target_hidden"),
+            ("sglang.srt.models.deepseek_v2", "DeepseekV2MoE", "_forward_shared_experts"),
+            (f"{npu}.attention.ascend_backend", "AscendAttnBackend", "_a5_zero_rope"),
+            (f"{npu}.moe.activation", "NPUSwigluMxfp8Quant", "_apply_activation"),
+            (f"{npu}.memory_pool_npu", "NPUMLATokenToKVPool", "_kv_local_offset"),
+        )
+        self.require_modules(tuple(mod for mod, _, _ in targets))
+        for mod_name, cls, method in targets:
+            owner = getattr(importlib.import_module(mod_name), cls)
+            self.assertTrue(callable(getattr(owner, method, None)), f"{cls}.{method} is missing")
+        moe = importlib.import_module("sglang.srt.models.deepseek_v2").DeepseekV2MoE
+        self.assertTrue(any(callable(getattr(moe, name, None)) for name in ("_gate_and_topk", "gate_and_topk")))
+        pool = importlib.import_module(f"{npu}.memory_pool_npu").NPUMLATokenToKVPool
+        source = inspect.getsource(pool)
+        for name in ("_compress_tail_k", "_compress_tail_score"):
+            self.assertIn(f"self.{name}", source)
 
     def test_host_symbols_and_entry_point_discovery(self):
         import tomllib
@@ -225,11 +392,16 @@ class HostContractTests(unittest.TestCase):
             callback, _ = plugins.load_plugins_by_group(group)["npu_megakernel"]
             callback()
             callback()
-            for arch, role, attr in (("GlmMoeDsaForCausalLM", "target", "TARGET"), ("GlmMoeDsaForCausalLMNextN", "nextn", "NEXTN")):
+            for arch, role, attr, mod_path in (
+                ("GlmMoeDsaForCausalLM", "target", "TARGET", "sgl_npu_mega.models.glm52.spec"),
+                ("GlmMoeDsaForCausalLMNextN", "nextn", "NEXTN", "sgl_npu_mega.models.glm52.spec"),
+                ("Glm5NextForConditionalGeneration", "target", "TARGET", "sgl_npu_mega.models.glm53_flash.glm53_flash_spec"),
+                ("Glm5NextForConditionalGenerationNextN", "nextn", "NEXTN", "sgl_npu_mega.models.glm53_flash.glm53_flash_spec"),
+            ):
                 exp = spec.MegakernelSpec(role, lambda resources, cfg: None)
                 with patch.object(spec, "import_module", return_value=NS(**{attr: exp})) as load:
                     self.assertIs(spec.find_spec(arch), exp)
-                    load.assert_called_once_with("sgl_npu_mega.models.glm52.spec")
+                    load.assert_called_once_with(mod_path)
             self.assertIsNone(spec.find_spec("UnregisteredModel"))
 
     def test_tp_routing_checked_and_online_updates_guarded(self):
@@ -280,6 +452,28 @@ class HostContractTests(unittest.TestCase):
                 b.build(model)
                 self.assertEqual(model._derived_weight_cache_error, "existing restriction")
 
+    def test_draft_rebinding_preserves_host_can_run_decorator(self):
+        from sgl_npu_mega.integration.draft import NpuEagleDraftRuntime
+
+        def native(_):
+            return True
+
+        @wraps(native)
+        def decorated(_):
+            return False
+
+        runner = NS(can_run_graph=decorated)
+        binding = NS(draft_mode="fused", pd_decode=False)
+        for _ in range(2):
+            runtime = NpuEagleDraftRuntime(NS(), binding)
+            runtime.bind_draft_graphs(runner)
+            installed = runner.can_run_graph
+            runtime.bind_draft_graphs(runner)
+            self.assertIs(runner.can_run_graph, installed)
+            self.assertIs(installed.__wrapped__, decorated)
+            self.assertIs(installed._npu_mk_runtime, runtime)
+            self.assertFalse(installed(NS()))
+
     def test_draft_admission_bound_once_and_host_weight_storage_guard(self):
         import torch
         from sgl_npu_mega.integration.binding import _assert_host_weights_intact, _weight_storages
@@ -320,6 +514,17 @@ class HostContractTests(unittest.TestCase):
         installed_init = sw_runner.draft_attn_backend.init_forward_metadata
         sw_rt2.bind_draft_graphs(sw_runner)
         self.assertIs(sw_runner.draft_attn_backend.init_forward_metadata, installed_init)
+        sw_worker.draft_runner = NS(forward=Mock(), canary_manager=object())
+        sw_rt2.bind_draft_graphs(sw_runner)
+        self.assertIs(sw_worker.draft_forward, installed_loop)
+        batch = NS(_npu_mk_draft_step=lambda _: "step")
+        installed_init(batch)
+        installed_init.__wrapped__.assert_called_once_with(batch)
+        sw_worker.draft_runner.canary_manager = None
+        installed_init(batch)
+        installed_init.__wrapped__.assert_called_once()
+        sw_orig_loop.side_effect = lambda fb: sw_worker.draft_runner.forward(fb)
+        self.assertEqual(sw_worker.draft_forward(batch).logits_output, "step")
 
         model = torch.nn.Linear(2, 2)
         model.tied = model.weight

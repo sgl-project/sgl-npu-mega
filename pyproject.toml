@@ -20,7 +20,8 @@ include = ["sgl_npu_mega*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-"sgl_npu_mega.operators.collectives" = ["sources/*.cpp", "sources/*.cpp.in"]
+"sgl_npu_mega.operators.ascendc" = ["src/common/mhc_reduce.h", "src/common/mx_quant.h"]
+"sgl_npu_mega.operators.collectives" = ["sources/*.cpp", "sources/*.cpp.in", "sources/*.h"]
 
 [tool.pytest.ini_options]
 # Warning noise the CPU unit gate (scripts/ci/unit_tests.py) would otherwise

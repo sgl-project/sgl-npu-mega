@@ -1,0 +1,416 @@
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+ * BladeRT is licensed under Mulan PSL v2.
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ *          http://license.coscl.org.cn/MulanPSL2
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+ * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+ * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
+ */
+
+// Single-node P2P symmetric-memory Direct-Push TwoShot BF16 AllReduce (Reduce-Scatter + AllGather).
+// Uses a dedicated 9 MiB symmetric buffer completely disjoint from OneShot, with static per-rank
+// and per-core partitioning (independent of payload numel) and strict all-blocks-active admission
+// so every core's monotonic epoch advances identically on every call.
+// With -DMK_FUSE_MHC_POST: fuses 4-stream MhcPost residual update sharing the same 9 MiB buffer
+// and epoch sequence, hiding x_l MTE2 prefetch across Phase-1/2 RTT and matching CANN MhcPost
+// FMA order (h_post * h_out first, then Axpy x[0..3]) in UB for 0-ULP parity.
+#include "p2p_mhc_post_common.h"
+
+static constexpr uint32_t kMaxBlocks = 64;
+// Static per-core slot budget: 32 KiB / core => up to min(2 MiB, blocks * 32 KiB) payload.
+static constexpr uint64_t kMaxCoreBytes = 32ULL * 1024ULL;
+static constexpr uint64_t kSlotStrideBytes = kMaxBlocks * kMaxCoreBytes;          // 2 MiB
+static constexpr uint64_t kRedBaseOffset = 2ULL * kSlotStrideBytes;               // 4 MiB
+static constexpr uint64_t kFlag1BaseOffset = 4ULL * kSlotStrideBytes;             // 8 MiB
+static constexpr uint64_t kFlag2BaseOffset =
+    kFlag1BaseOffset + 2ULL * kMaxBlocks * kP2pMaxWorld * 64ULL;                  // 8 MiB + 64 KiB
+static constexpr uint64_t kEpochBaseOffset =
+    kFlag2BaseOffset + 2ULL * kMaxBlocks * kP2pMaxWorld * 64ULL;                  // 8 MiB + 128 KiB
+#ifdef MK_FUSE_MHC_POST
+static constexpr uint32_t kTileElems = 1024;
+static constexpr uint32_t kRegTileElems = 512;
+#ifdef MK_FUSE_MOE_FINALIZE
+#define MK_TWOSHOT_ENTRY mk_p2p_allreduce_push_twoshot_mhc_post_moe_bfloat16
+#define MK_TWOSHOT_IMPL  mk_p2p_allreduce_push_twoshot_mhc_post_moe_bfloat16_impl
+#else
+#define MK_TWOSHOT_ENTRY mk_p2p_allreduce_push_twoshot_mhc_post_bfloat16
+#define MK_TWOSHOT_IMPL  mk_p2p_allreduce_push_twoshot_mhc_post_bfloat16_impl
+#endif
+#else
+#define MK_TWOSHOT_ENTRY mk_p2p_allreduce_push_twoshot_bfloat16
+#define MK_TWOSHOT_IMPL  mk_p2p_allreduce_push_twoshot_bfloat16_impl
+#endif
+
+#ifdef MK_FUSE_MHC_POST
+namespace twoshot_reg {
+using namespace p2p_reg;
+
+// TP8 mHC follows the Native BF16 rank order.
+__simd_vf__ inline void Reduce64(
+    __ubuf__ BF *rsIn, __ubuf__ BF *selfSrc, uint32_t myRank, uint32_t world, uint32_t sub, uint16_t groups)
+{
+    MaskReg mask = CreateMask<float, MaskPattern::ALL>();
+    for (uint16_t g = 0; g < groups; ++g) {
+        const uint32_t off = g * 64U;
+        F acc, cur;
+        Load64(acc, (myRank == 0U ? selfSrc : rsIn) + off, mask);
+        for (uint32_t r = 1U; r < world; ++r) {
+            Load64(cur, (r == myRank ? selfSrc : rsIn + r * sub) + off, mask);
+            Add(acc, acc, cur, mask);
+            if (world == 8U && r + 1U < world) {
+                RegTensor<BF> packed;
+                Cast<BF, float, RNE>(packed, acc, mask);
+                Cast<float, BF, WIDEN>(acc, packed, mask);
+            }
+        }
+        Save64(rsIn + off, acc, mask);
+    }
+}
+
+__simd_vf__ inline void MhcPost64(
+    __ubuf__ BF *reduced, __ubuf__ BF *x, __ubuf__ BF *y, uint32_t chunk, uint16_t groups,
+    MK_MHC_COEFF_PARAMS)
+{
+    MaskReg mask = CreateMask<float, MaskPattern::ALL>();
+    for (uint16_t g = 0; g < groups; ++g) {
+        const uint32_t off = g * 64U;
+        F sum;
+        Load64(sum, reduced + off, mask);
+        MhcPostStep64<kRegTileElems>(sum, x, y, chunk, off, mask, MK_MHC_COEFF_PASS);
+    }
+}
+}  // namespace twoshot_reg
+#endif
+
+extern "C" __attribute__((noinline)) __aicore__ void MK_TWOSHOT_IMPL(
+    __gm__ const uint64_t *args)
+{
+    __gm__ const uint64_t *meta = reinterpret_cast<__gm__ const uint64_t *>(args[0]);
+#if defined(MK_FUSE_MHC_POST) && defined(MK_FUSE_MOE_FINALIZE)
+    __gm__ const bfloat16_t *routed_ptr = reinterpret_cast<__gm__ const bfloat16_t *>(args[1]);
+    __gm__ const bfloat16_t *shared_ptr = reinterpret_cast<__gm__ const bfloat16_t *>(args[2]);
+    __gm__ const float *weights_ptr = reinterpret_cast<__gm__ const float *>(args[3]);
+    __gm__ const int32_t *inv_ptr = reinterpret_cast<__gm__ const int32_t *>(args[4]);
+    __gm__ const bfloat16_t *x_ptr = reinterpret_cast<__gm__ const bfloat16_t *>(args[5]);
+    __gm__ const float *hres_ptr = reinterpret_cast<__gm__ const float *>(args[6]);
+    __gm__ const float *hpost_ptr = reinterpret_cast<__gm__ const float *>(args[7]);
+    __gm__ bfloat16_t *y_ptr = reinterpret_cast<__gm__ bfloat16_t *>(args[8]);
+#else
+    __gm__ const bfloat16_t *src_ptr = reinterpret_cast<__gm__ const bfloat16_t *>(args[1]);
+#ifdef MK_FUSE_MHC_POST
+    __gm__ const bfloat16_t *x_ptr = reinterpret_cast<__gm__ const bfloat16_t *>(args[2]);
+    __gm__ const float *hres_ptr = reinterpret_cast<__gm__ const float *>(args[3]);
+    __gm__ const float *hpost_ptr = reinterpret_cast<__gm__ const float *>(args[4]);
+    __gm__ bfloat16_t *y_ptr = reinterpret_cast<__gm__ bfloat16_t *>(args[5]);
+#else
+    __gm__ bfloat16_t *out_ptr = reinterpret_cast<__gm__ bfloat16_t *>(args[2]);
+#endif
+#endif
+
+    const uint32_t bid = AscendC::GetBlockIdx();
+    const uint32_t my_rank = static_cast<uint32_t>(meta[8]);
+    const uint32_t numel   = static_cast<uint32_t>(meta[9]);
+    const uint32_t blocks  = static_cast<uint32_t>(meta[10]);
+    const uint32_t world   = static_cast<uint32_t>(meta[11]);
+
+    if (bid >= blocks || world < 2 || world > kP2pMaxWorld
+#ifdef MK_FUSE_MHC_POST
+        || numel == 0 || (numel % kMhcHidden) != 0
+#endif
+    ) {
+        return;
+    }
+
+    // Host admission guarantees numel % (blocks * world * 16) == 0 and chunk * 2 <= kMaxCoreBytes.
+    const uint32_t chunk = numel / blocks;
+    const uint32_t sub = chunk / world;
+    const uint32_t elem_off = bid * chunk;
+#ifdef MK_FUSE_MHC_POST
+    const uint32_t row_start = elem_off / kMhcHidden;
+    const uint32_t row_end = (elem_off + chunk - 1U) / kMhcHidden;
+    const uint32_t n_rows = row_end - row_start + 1U;
+    if (n_rows > kMhcMaxRowsPerCore) {
+        return;
+    }
+#endif
+    const uint64_t rank_shard_stride = kSlotStrideBytes / world;
+    const uint64_t sub_stride = kMaxCoreBytes / world;
+    const uint64_t core_off = static_cast<uint64_t>(bid) * sub_stride;
+
+    uint64_t peer_base[kP2pMaxWorld];
+    for (uint32_t r = 0; r < world; ++r) {
+        peer_base[r] = meta[r];
+    }
+
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> flag_ub_buf, poll_ub_buf, src_buf, rs_in_buf, acc_buf, tmp_buf;
+    pipe.InitBuffer(flag_ub_buf, 64);
+    pipe.InitBuffer(poll_ub_buf, kP2pMaxWorld * 64);
+    pipe.InitBuffer(src_buf, chunk * sizeof(bfloat16_t));
+    pipe.InitBuffer(rs_in_buf, world * sub * sizeof(bfloat16_t));
+    pipe.InitBuffer(acc_buf, sub * sizeof(float));
+    pipe.InitBuffer(tmp_buf, sub * sizeof(float));
+
+    AscendC::LocalTensor<uint64_t> flag_ub = flag_ub_buf.Get<uint64_t>();
+    AscendC::LocalTensor<uint64_t> poll_ub = poll_ub_buf.Get<uint64_t>();
+    AscendC::LocalTensor<bfloat16_t> src_lt = src_buf.Get<bfloat16_t>();
+    AscendC::LocalTensor<bfloat16_t> rs_in_lt = rs_in_buf.Get<bfloat16_t>();
+    AscendC::LocalTensor<float> acc_lt = acc_buf.Get<float>();
+    AscendC::LocalTensor<float> tmp_lt = tmp_buf.Get<float>();
+#ifdef MK_FUSE_MHC_POST
+    MhcPostUb<kTileElems> mhc;
+    mhc.Init(pipe, chunk);
+#ifdef MK_FUSE_MOE_FINALIZE
+    MoeFinalizeUb<kMoeFinalizeChunkTileElems, 2> moe;
+    moe.Init(pipe);
+#endif
+#endif
+
+    // 1. Contiguous load of this core's full chunk and per-core monotonic epoch.
+#if defined(MK_FUSE_MHC_POST) && defined(MK_FUSE_MOE_FINALIZE)
+    AscendC::GlobalTensor<uint64_t> epoch_gm;
+    epoch_gm.SetGlobalBuffer(
+        reinterpret_cast<__gm__ uint64_t *>(peer_base[my_rank] + kEpochBaseOffset + bid * 64ULL), 8);
+    // 融合 MoE Finalize：优先发起元数据与 epoch 加载，随后按 1024 元素双缓冲交错搬运 shared + 8 路 routed 完成归约
+    LoadMoeFinalizeMetaMte2(inv_ptr, weights_ptr, row_start, n_rows, moe.inv, moe.weight);
+    AscendC::DataCopy(flag_ub, epoch_gm, 4);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(0);
+    const uint64_t epoch = flag_ub.GetValue(0) + 1ULL;
+    flag_ub.SetValue(0, epoch);
+    const uint32_t slot = static_cast<uint32_t>(epoch & 1ULL);
+    const uint32_t routes = (numel / kMhcHidden) * kMoeTopK;
+    uint32_t dst_rows[kMhcMaxRowsPerCore][kMoeTopK];
+    float moe_w[kMhcMaxRowsPerCore][kMoeTopK];
+    uint8_t valid_mask[kMhcMaxRowsPerCore];
+    UnpackMoeFinalizeMeta(n_rows, routes, moe.inv, moe.weight, dst_rows, moe_w, valid_mask);
+    static_assert(kTileElems >= kMoeFinalizeChunkTileElems,
+                  "TwoShot mhc.tile_f32 must hold one MoE finalize chunk tile");
+    RunMoeFinalizeChunk<kMoeFinalizeChunkTileElems>(
+        routed_ptr, shared_ptr, elem_off, chunk, row_start, dst_rows, moe_w, valid_mask,
+        src_lt, moe.routed, mhc.y_f32, mhc.tile_f32);
+#else
+    AscendC::GlobalTensor<bfloat16_t> src_gm;
+    src_gm.SetGlobalBuffer(const_cast<__gm__ bfloat16_t *>(src_ptr + elem_off), chunk);
+    AscendC::DataCopy(src_lt, src_gm, chunk);
+
+    AscendC::GlobalTensor<uint64_t> epoch_gm;
+    epoch_gm.SetGlobalBuffer(
+        reinterpret_cast<__gm__ uint64_t *>(peer_base[my_rank] + kEpochBaseOffset + bid * 64ULL), 8);
+    AscendC::DataCopy(flag_ub, epoch_gm, 4);
+    const uint64_t epoch = CommitEpoch(flag_ub);
+    const uint32_t slot = static_cast<uint32_t>(epoch & 1ULL);
+#endif
+#ifdef MK_FUSE_MHC_POST
+    float hr[kMhcMaxRowsPerCore][kMhcStreams][kMhcStreams];
+    float hp[kMhcMaxRowsPerCore][kMhcStreams];
+#endif
+
+    const uint64_t flag_slot_offset = (slot * static_cast<uint64_t>(kMaxBlocks) + bid) * kP2pMaxWorld * 64ULL;
+    const uint64_t raw_slot_base = slot * kSlotStrideBytes;
+    const uint64_t red_slot_base = kRedBaseOffset + slot * kSlotStrideBytes;
+    const uint64_t my_sender_raw_off = raw_slot_base + static_cast<uint64_t>(my_rank) * rank_shard_stride + core_off;
+    const uint64_t my_sender_red_off = red_slot_base + static_cast<uint64_t>(my_rank) * rank_shard_stride + core_off;
+
+    AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(0);
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(0);
+#if defined(MK_FUSE_MHC_POST) && defined(MK_FUSE_MOE_FINALIZE)
+    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(0);
+    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(0);
+#else
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(0);
+#endif
+
+    // 2. Phase 1 (Direct-Push Scatter): push sub-slices to peers and raise Phase-1 flags ASAP.
+    for (uint32_t step = 1; step < world; ++step) {
+        const uint32_t r = (my_rank + step) % world;
+        AscendC::GlobalTensor<bfloat16_t> peer_raw_gm;
+        peer_raw_gm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(peer_base[r] + my_sender_raw_off), sub);
+        AscendC::DataCopy(peer_raw_gm, src_lt[r * sub], sub);
+    }
+    AscendC::PipeBarrier<PIPE_MTE3>();
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(0);
+#ifdef MK_FUSE_MHC_POST
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(2);
+#endif
+    PushPeerFlags(peer_base, world, my_rank, flag_slot_offset + kFlag1BaseOffset, flag_ub);
+    // Epoch is only read by the local rank on the next launch; issue after peer pushes and drain at the final MTE3_S wait.
+    AscendC::DataCopy(epoch_gm, flag_ub, 4);
+
+#ifdef MK_FUSE_MHC_POST
+    // Hide coefficient loads and the first half of 4-stream x_l prefetch inside the Phase-1 peer RTT window.
+    LoadMhcPostCoeffsMte2(hres_ptr, hpost_ptr, row_start, n_rows, mhc.hres, mhc.hpost);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(3);
+    const uint32_t half_chunk = ((chunk / 2U) / 16U) * 16U;
+    PrefetchXRange(x_ptr, elem_off, chunk, 0U, half_chunk, mhc.x);
+#endif
+
+    // 3. Poll local Phase-1 flags and run Phase 2 (Local FP32 Reduce + Direct-Push Gather).
+    PollPeerFlags<1>(peer_base[my_rank] + flag_slot_offset + kFlag1BaseOffset, world, my_rank, epoch, poll_ub);
+
+    for (uint32_t r = 0; r < world; ++r) {
+        if (r == my_rank) continue;
+        const uint64_t local_raw_off = raw_slot_base + static_cast<uint64_t>(r) * rank_shard_stride + core_off;
+        AscendC::GlobalTensor<bfloat16_t> local_raw_gm;
+        local_raw_gm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(peer_base[my_rank] + local_raw_off), sub);
+        AscendC::DataCopy(rs_in_lt[r * sub], local_raw_gm, sub);
+    }
+
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(0);
+
+#ifdef MK_FUSE_MHC_POST
+    if ((sub & 63U) == 0U) {
+        twoshot_reg::Reduce64(
+            (__ubuf__ bfloat16_t *)rs_in_lt.GetPhyAddr(),
+            (__ubuf__ bfloat16_t *)src_lt[my_rank * sub].GetPhyAddr(),
+            my_rank, world, sub, static_cast<uint16_t>(sub / 64U));
+        AscendC::PipeBarrier<PIPE_V>();
+    } else
+#endif
+    {
+        AscendC::LocalTensor<bfloat16_t> first = (my_rank == 0) ? src_lt[0] : rs_in_lt[0];
+        AscendC::Cast(acc_lt, first, AscendC::RoundMode::CAST_NONE, sub);
+        AscendC::PipeBarrier<PIPE_V>();
+        for (uint32_t r = 1; r < world; ++r) {
+            AscendC::LocalTensor<bfloat16_t> cur = (r == my_rank) ? src_lt[my_rank * sub] : rs_in_lt[r * sub];
+            AscendC::Cast(tmp_lt, cur, AscendC::RoundMode::CAST_NONE, sub);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Add(acc_lt, acc_lt, tmp_lt, sub);
+            if (world == 8U && r + 1U < world) {
+                // Rank 0 was consumed before the loop (from src_lt[0] on rank 0).
+                // No input for r >= 1 reads rs_in_lt[0], so reuse it for BF16 rounding.
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Cast(rs_in_lt[0], acc_lt, AscendC::RoundMode::CAST_RINT, sub);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Cast(acc_lt, rs_in_lt[0], AscendC::RoundMode::CAST_NONE, sub);
+            }
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+        AscendC::Cast(rs_in_lt[0], acc_lt, AscendC::RoundMode::CAST_RINT, sub);
+        AscendC::PipeBarrier<PIPE_V>();
+    }
+
+    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(0);
+#ifndef MK_FUSE_MHC_POST
+    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(0);
+#endif
+    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(0);
+
+    for (uint32_t step = 1; step < world; ++step) {
+        const uint32_t r = (my_rank + step) % world;
+        AscendC::GlobalTensor<bfloat16_t> peer_red_gm;
+        peer_red_gm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(peer_base[r] + my_sender_red_off), sub);
+        AscendC::DataCopy(peer_red_gm, rs_in_lt[0], sub);
+    }
+    AscendC::PipeBarrier<PIPE_MTE3>();
+    PushPeerFlags(peer_base, world, my_rank, flag_slot_offset + kFlag2BaseOffset, flag_ub);
+
+#ifdef MK_FUSE_MHC_POST
+    // Copy local reduced slice into src_lt and hide second half of x_l MTE2 prefetch in Phase-2 RTT.
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(2);
+    AscendC::DataCopy(src_lt[my_rank * sub], rs_in_lt[0], sub);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(0);
+    PrefetchXRange(x_ptr, elem_off, chunk, half_chunk, chunk, mhc.x);
+#else
+    // Overlap local output write for my_rank with peer Phase-2 flag arrival.
+    AscendC::GlobalTensor<bfloat16_t> out_self_gm;
+    out_self_gm.SetGlobalBuffer(out_ptr + elem_off + my_rank * sub, sub);
+    AscendC::DataCopy(out_self_gm, rs_in_lt[0], sub);
+#endif
+
+    // 4. Phase 3 (Local Gather): poll Phase-2 flags and read peers' reduced sub-slices into src_lt.
+    PollPeerFlags<2>(peer_base[my_rank] + flag_slot_offset + kFlag2BaseOffset, world, my_rank, epoch, poll_ub);
+
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(0);
+    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(0);
+
+    for (uint32_t r = 0; r < world; ++r) {
+        if (r == my_rank) continue;
+        const uint64_t local_red_off = red_slot_base + static_cast<uint64_t>(r) * rank_shard_stride + core_off;
+        AscendC::GlobalTensor<bfloat16_t> local_red_gm;
+        local_red_gm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(peer_base[my_rank] + local_red_off), sub);
+        AscendC::DataCopy(src_lt[r * sub], local_red_gm, sub);
+    }
+
+#ifdef MK_FUSE_MHC_POST
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(2);
+    // Overlap scalar coefficient unpacking with Phase-3 local HBM reads; event 3 confirms coefficients arrived.
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(3);
+    UnpackMhcPostCoeffs(n_rows, mhc.hres, mhc.hpost, hr, hp);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(2);
+
+    if ((chunk & 63U) == 0U && (elem_off & 63U) == 0U) {
+        auto *red_ptr = (__ubuf__ bfloat16_t *)src_lt.GetPhyAddr();
+        auto *x_ub_ptr = (__ubuf__ bfloat16_t *)mhc.x.GetPhyAddr();
+        constexpr uint32_t kSlotElems = kMhcStreams * kRegTileElems;
+        bool slot_busy[2] = {false, false};
+        uint32_t iter = 0U;
+        for (uint32_t off = 0U; off < chunk;) {
+            const uint32_t g_pos = elem_off + off;
+            const uint32_t row = g_pos / kMhcHidden;
+            const uint32_t col = g_pos - row * kMhcHidden;
+            const uint32_t ri = row - row_start;
+            uint32_t seg = chunk - off;
+            const uint32_t row_rem = kMhcHidden - col;
+            if (seg > row_rem) seg = row_rem;
+            if (seg > kRegTileElems) seg = kRegTileElems;
+
+            const uint32_t s = iter & 1U;
+            if (slot_busy[s]) {
+                WaitSlotFlag<AscendC::HardEvent::MTE3_V, 2>(s);
+                slot_busy[s] = false;
+            }
+
+            AscendC::LocalTensor<bfloat16_t> tile_s = mhc.tile_bf16[s * kSlotElems];
+            twoshot_reg::MhcPost64(
+                red_ptr + off, x_ub_ptr + off, (__ubuf__ bfloat16_t *)tile_s.GetPhyAddr(),
+                chunk, static_cast<uint16_t>(seg / 64U),
+                MK_MHC_COEFF_ARGS(hp[ri], hr[ri]));
+
+            SetSlotFlag<AscendC::HardEvent::V_MTE3, 2>(s);
+            WaitSlotFlag<AscendC::HardEvent::V_MTE3, 2>(s);
+            StoreMhcStreams<kRegTileElems>(y_ptr, row, col, seg, tile_s);
+            SetSlotFlag<AscendC::HardEvent::MTE3_V, 2>(s);
+            slot_busy[s] = true;
+            off += seg;
+            ++iter;
+        }
+        for (uint32_t s = 0U; s < 2U; ++s) {
+            if (slot_busy[s]) {
+                WaitSlotFlag<AscendC::HardEvent::MTE3_V, 2>(s);
+            }
+        }
+    } else {
+        RunMhcPostEpilogue<kTileElems>(
+            y_ptr, elem_off, chunk, row_start, hr, hp,
+            src_lt, mhc.x, mhc.y_f32, mhc.tile_bf16, mhc.tile_f32);
+    }
+#else
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(1);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(1);
+
+    if (my_rank > 0) {
+        AscendC::GlobalTensor<bfloat16_t> out_lo_gm;
+        out_lo_gm.SetGlobalBuffer(out_ptr + elem_off, my_rank * sub);
+        AscendC::DataCopy(out_lo_gm, src_lt[0], my_rank * sub);
+    }
+    if (my_rank + 1 < world) {
+        const uint32_t hi_off = (my_rank + 1) * sub;
+        const uint32_t hi_len = (world - my_rank - 1) * sub;
+        AscendC::GlobalTensor<bfloat16_t> out_hi_gm;
+        out_hi_gm.SetGlobalBuffer(out_ptr + elem_off + hi_off, hi_len);
+        AscendC::DataCopy(out_hi_gm, src_lt[hi_off], hi_len);
+    }
+#endif
+
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
+}
+
+MK_DEFINE_AIV_ENTRY(MK_TWOSHOT_ENTRY, MK_TWOSHOT_IMPL);

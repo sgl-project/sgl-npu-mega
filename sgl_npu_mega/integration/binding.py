@@ -18,9 +18,11 @@ from .env import env_choice, env_int
 from .pd_decode import install_handoff_hook
 from .policy import (
     ModelConstraints,
+    cpu_seq_lens_values,
     draft_mode,
     is_plain_greedy,
     mk_draft_enabled,
+    sampling_supported,
     serving_config_failures,
     window_fits,
 )
@@ -39,12 +41,24 @@ __all__ = [
 ]
 
 
+def _live_seq_count(batch, supports_padded_verify: bool) -> int | None:
+    """Return active sequence count for padded-verify batches, or None to validate every entry."""
+    if not supports_padded_verify:
+        return None
+    pad = getattr(batch, "num_padding", 0)
+    if type(pad) is not int or pad <= 0:
+        return None
+    return max(0, int(batch.batch_size) - pad)
+
+
 def replicated_target_decline(
     batch,
     rows,
     capture,
     *,
     max_window: int | None = None,
+    supports_host_sampling: bool = False,
+    supports_padded_verify: bool = False,
 ):
     """A HOST decision every TP rank reaches from the same replicated inputs.
 
@@ -62,20 +76,31 @@ def replicated_target_decline(
         return True
     if batch.batch_size < 1:
         return True
-    if not capture and not is_plain_greedy(batch):
+    sampling = sampling_supported if supports_host_sampling else is_plain_greedy
+    if not capture and not sampling(batch):
         return True
-    return not window_fits(batch, rows // batch.batch_size, max_window=max_window)
+    return not window_fits(
+        batch,
+        rows // batch.batch_size,
+        max_window=max_window,
+        live_count=_live_seq_count(batch, supports_padded_verify),
+    )
 
 
 def _weight_storages(model):
     """Snapshot every host parameter as ``name -> (address, bytes)``."""
-    return {
+    storages = {
         name: (
             tensor.untyped_storage().data_ptr(),
             tensor.untyped_storage().nbytes(),
         )
         for name, tensor in model.state_dict(keep_vars=True).items()
     }
+    if callable(getattr(model, "named_buffers", None)):
+        for name, tensor in model.named_buffers(remove_duplicate=False):
+            storage = tensor.untyped_storage()
+            storages[name] = (storage.data_ptr(), storage.nbytes())
+    return storages
 
 
 def _assert_host_weights_intact(model, before):
@@ -105,6 +130,15 @@ class ModelBridge(Protocol):
     Layout checks (``supports_batch_layout`` / ``can_use_short_context``) must
     not write to the KV pool. ``stage_capture_batch`` may zero borrowed scratch
     KV pages while they are allocated for capture/warmup.
+
+    Bridges may optionally expose capability flags (``supports_host_sampling``,
+    ``supports_padded_verify``, ``supports_draft_padding``,
+    ``short_capture_first``, ``skip_host_load_batch``) and lifecycle hooks
+    (``fused_draft_admission``, ``has_valid_seed_topk``, ``binding_layout``,
+    ``prepare_capture``, ``capture_session``, ``prewarm_serving_staging``,
+    ``prepare_replay``, ``on_cleanup``) on the bridge type; ``Binding``,
+    ``MegaGraphBackend``, and ``NpuEagleDraftRuntime`` fall back to their
+    default behavior whenever an optional attribute or hook is absent.
     """
 
     def supports_batch_layout(self, batch, mode, *, steps, capture=False) -> bool: ...
@@ -196,7 +230,7 @@ class Binding:
         """Host SGLang preflight contract alias for ``draft_mode``."""
         return self.draft_mode
 
-    def hit(self, route):
+    def hit(self, route, *, shape=None):
         """Count and log dispatches for one route."""
         counts = self.dispatch_counts
         counts[route] = counts.get(route, 0) + 1
@@ -208,9 +242,11 @@ class Binding:
             )
         if route not in self.hits:
             self.hits.add(route)
+            shape_str = f" shape={shape}" if shape is not None else ""
             logger.info(
-                "Ascend MK dispatch=%s N=%s rank=%s",
+                "Ascend MK dispatch=%s%s N=%s rank=%s",
                 route,
+                shape_str,
                 self.steps,
                 get_parallel().tp_rank,
             )
@@ -218,14 +254,15 @@ class Binding:
     def build(self, model):
         """Build the MegaKernel runtime and verify host weight storage stayed intact."""
         # Only build runs after SGLang has admitted the binding on every TP rank.
-        check_tp_routing(vote_mode=self.vote_mode, pd_decode=self.pd_decode)
-        if self._build_runtime is None:
-            raise RuntimeError("NPU megakernel binding has no runtime builder")
-        before = _weight_storages(model)
+        self.runtime = None
+        group, world = check_tp_routing(vote_mode=self.vote_mode, pd_decode=self.pd_decode)
         local_error = None
         local_exc = None
         try:
-            self.runtime = self._build_runtime(model, draft=self.role == "nextn")
+            if self._build_runtime is None:
+                raise RuntimeError("NPU megakernel binding has no runtime builder")
+            before = _weight_storages(model)
+            runtime = self._build_runtime(model, draft=self.role == "nextn")
             _assert_host_weights_intact(model, before)
         except Exception as exc:  # pylint: disable=broad-exception-caught
             local_exc = exc
@@ -234,11 +271,6 @@ class Binding:
         # (e.g. OOM) fails every rank cleanly instead of hanging peers.
         import torch.distributed as dist
 
-        try:
-            group = get_parallel().tp_group.cpu_group
-            world = dist.get_world_size(group)
-        except Exception:  # pylint: disable=broad-exception-caught
-            group, world = None, 1
         if group is not None and world > 1:
             outcomes = [None] * world
             dist.all_gather_object(outcomes, local_error, group=group)
@@ -250,6 +282,7 @@ class Binding:
                 )
         elif local_exc is not None:
             raise local_exc
+        self.runtime = runtime
         # In-place host updates cannot refresh the runtime's derived weights.
         if getattr(model, "_derived_weight_cache_error", None) is None:
             model._derived_weight_cache_error = (
@@ -265,12 +298,14 @@ class Binding:
         snapshot = getattr(self.bridge, "binding_layout", None)
         if snapshot is None:
             return
-
-        directory = Path(self.audit) / f"tp{get_parallel().tp_rank}"
-        directory.mkdir(exist_ok=True, parents=True)
-        (directory / f"bind-{self.role}.json").write_text(
-            json.dumps(snapshot(self.runtime), indent=2), encoding="utf-8"
-        )
+        try:
+            directory = Path(self.audit) / f"tp{get_parallel().tp_rank}"
+            directory.mkdir(exist_ok=True, parents=True)
+            (directory / f"bind-{self.role}.json").write_text(
+                json.dumps(snapshot(self.runtime), indent=2), encoding="utf-8"
+            )
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.exception("[sgl_npu_mega] binding audit failed")
 
     def draft_runtime(self, worker):
         """Create the draft runtime wrapper, installing the PD handoff hook if needed."""
@@ -297,28 +332,39 @@ class Binding:
                 worker.draft_runtime = self.draft_runtime(worker)
         return MegaGraphBackend(runner, self)
 
-    def target_route(self, batch, *, generic_ready, short_ready, capture=False):
+    def target_route(self, batch, *, generic_ready, short_ready, capture=False, local_only=False):
         """Return the local candidate for capture_one() or the selected replay route."""
         mode = batch.forward_mode
         if not (mode.is_decode() or mode.is_target_verify()):
             return TargetRoute.HOST
+        bridge_type = type(self.bridge)
+        supports_sampling = getattr(bridge_type, "supports_host_sampling", False)
+        supports_padded_verify = getattr(bridge_type, "supports_padded_verify", False)
         rows = batch.input_ids.numel()
         local = TargetRoute.HOST
+        sampling = sampling_supported if supports_sampling else is_plain_greedy
+        live_count = _live_seq_count(batch, supports_padded_verify)
+        seq_vals = None
         if (
             generic_ready
             and getattr(batch, "input_embeds", None) is None
-            and (capture or is_plain_greedy(batch))
+            and (capture or sampling(batch))
             and batch.batch_size > 0
-            and batch.out_cache_loc is not None
-            and batch.out_cache_loc.numel() == rows
+            and (
+                supports_padded_verify
+                or (batch.out_cache_loc is not None and batch.out_cache_loc.numel() == rows)
+            )
             and self.bridge.supports_batch_layout(
                 batch, "target_verify" if mode.is_target_verify() else "target_decode",
                 steps=self.steps, capture=capture
             )
+            and (seq_vals := cpu_seq_lens_values(getattr(batch, "seq_lens_cpu", None))) is not None
             and window_fits(
                 batch,
                 rows // batch.batch_size,
                 max_window=self.constraints.max_window,
+                values=seq_vals,
+                live_count=live_count,
             )
         ):
             local = TargetRoute.GENERIC
@@ -329,18 +375,20 @@ class Binding:
                     "target_verify" if mode.is_target_verify() else "target_decode",
                     steps=self.steps,
                     capture=capture,
-                    seq_lens=getattr(batch, "seq_lens_cpu", None),
+                    seq_lens=seq_vals,
                 )
             ):
                 local = TargetRoute.SHORT
-        if capture:
+        if capture or local_only:
             # capture_one() votes on this candidate across all TP ranks.
             return local
         if (
             self.vote_mode == "auto"
             and local == TargetRoute.HOST
             and replicated_target_decline(
-                batch, rows, capture=False, max_window=self.constraints.max_window
+                batch, rows, capture=False, max_window=self.constraints.max_window,
+                supports_host_sampling=supports_sampling,
+                supports_padded_verify=supports_padded_verify,
             )
         ):
             return TargetRoute.HOST
@@ -367,7 +415,7 @@ def open_role(
         return Decline(f"{role}: {reason}", expected=expected)
 
     configured_draft_mode = (
-        "none" if role == "target" and cfg.speculative_algorithm is None else draft_mode()
+        "none" if role == "target" and getattr(cfg, "speculative_algorithm", None) is None else draft_mode()
     )
     reasons = []
     # The host treats a missing graph config as the full backend.
@@ -402,7 +450,7 @@ def open_role(
     return Binding(
         role,
         configured_draft_mode,
-        cfg.speculative_num_steps,
+        getattr(cfg, "speculative_num_steps", None) or 0,
         bridge,
         pd_decode=cfg.disaggregation_mode == "decode",
         build_runtime=build_runtime,

@@ -12,10 +12,31 @@ from sgl_npu_mega.integration.policy import (
     serving_config_failures,
     window_fits,
 )
-from sgl_npu_mega.integration.supported_models import GLM52
+from sgl_npu_mega.integration.supported_models import GLM52, GLM53_FLASH, SUPPORTED_MODELS
 
 
 class PolicyConstraintTests(unittest.TestCase):
+    def test_kv_cache_modes(self):
+        self.assertEqual(GLM53_FLASH.declared_kv_cache_dtypes(), ("bfloat16", "fp8_e4m3"))
+        self.assertEqual(GLM52.declared_kv_cache_dtypes(), ("fp8_e4m3",))
+        for dtype in GLM53_FLASH.declared_kv_cache_dtypes():
+            self.assertEqual(serving_config_failures(_cfg(page_size=512, kv_cache_dtype=dtype), constraints=GLM53_FLASH), [])
+        for dtype in ("auto", "int8", "fp8_e5m2"):
+            reasons = serving_config_failures(_cfg(page_size=512, kv_cache_dtype=dtype), constraints=GLM53_FLASH)
+            self.assertTrue(any("bfloat16" in reason and "fp8_e4m3" in reason for reason in reasons))
+        with self.assertRaisesRegex(ValueError, "kv_cache_dtypes"):
+            ModelConstraints(128, "bfloat16", 8, kv_cache_dtypes=("fp8_e4m3",))
+        nextn = SUPPORTED_MODELS["Glm5NextForConditionalGenerationNextN"].constraints
+        self.assertEqual((GLM53_FLASH.min_spec_steps, GLM53_FLASH.max_spec_steps), (1, 7))
+        self.assertEqual((nextn.min_spec_steps, nextn.max_spec_steps), (2, 7))
+        cfg = _cfg(
+            page_size=512, kv_cache_dtype="bfloat16",
+            speculative_algorithm="NEXTN", speculative_eagle_topk=1,
+            speculative_num_steps=1, speculative_num_draft_tokens=2,
+        )
+        self.assertEqual(serving_config_failures(cfg, constraints=GLM53_FLASH), [])
+        self.assertTrue(any("steps=1" in r for r in serving_config_failures(cfg, constraints=nextn)))
+
     def test_glm52_defaults_and_scheduling_modes(self):
         self.assertEqual((GLM52.page_size, GLM52.kv_cache_dtype, GLM52.tp_size, GLM52.max_window), (128, "fp8_e4m3", 8, None))
         self.assertEqual(serving_config_failures(_cfg(), constraints=GLM52), [])
@@ -100,6 +121,15 @@ class PageSlotsFallbackTests(unittest.TestCase):
             with patch("sgl_npu_mega.integration.policy._read_server_args", side_effect=unavailable) as reader:
                 self.assertEqual(policy.page_slots(), 1024)
                 self.assertEqual(reader.call_count, 0)
+
+    def test_cpu_seq_lens_numpy2_compat_and_window_fits_live_count(self):
+        # NumPy 2.x arrays expose .device == "cpu" (a str without .type).
+        np2_like = NS(device="cpu", reshape=lambda *_: NS(tolist=lambda: [16, 32, 999999]))
+        self.assertEqual(policy.cpu_seq_lens_values(np2_like), (16, 32, 999999))
+        batch = NS(seq_lens_cpu=np2_like)
+        self.assertFalse(policy.window_fits(batch, 6, max_window=1024))
+        self.assertTrue(policy.window_fits(batch, 6, max_window=1024, live_count=2))
+        self.assertFalse(policy.window_fits(batch, 6, max_window=1024, live_count=0))
 
 
 if __name__ == "__main__":

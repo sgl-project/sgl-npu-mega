@@ -52,6 +52,7 @@ def _fake_modules():
     graph.ops = ops
     payload = types.ModuleType("sgl_npu_mega.operators.ascendc._payload")
     payload.ASCENDC_OPS = None
+    payload.has_kernels = lambda *_: True
     modules = {
         "bladert": bladert, "bladert.graph": graph, "bladert.graph.ops": ops,
         "torch": torch, "sgl_npu_mega": types.ModuleType("sgl_npu_mega"),
@@ -127,11 +128,30 @@ class DirectRouteWindowTests(unittest.TestCase):
         torch_npu.npu_dynamic_mx_quant = missing
         with (
             patch.object(self.module, "ASCENDC_OPS", object()),
+            patch.object(self.module, "_vector_blocks", return_value=8),
+            patch.dict(sys.modules, {"sgl_npu_mega.operators._device": types.SimpleNamespace(is_fatal_device_error=lambda _: False, capture_releases_intermediate=lambda _: True)}),
             patch.dict(sys.modules, {"torch_npu": torch_npu}),
             self.assertLogs(self.module.logger, level="WARNING"),
         ):
             self.assertIsNone(self.module.try_direct_route(*inputs, _Capture()))
         missing.assert_called_once()
+
+    def test_share_rows_window_limits(self):
+        cap = _Capture()
+        self.assertEqual(self.module.SHARE_ROWS_MAX_ROUTES, 512)
+        self.assertEqual(self.module.SHARE_ROWS_KERNEL_MAX_ROUTES, 1024)
+        for rows, max_routes, ok in (
+            (1, 768, True), (64, 512, True), (96, 512, False), (96, 768, True),
+            (128, 1024, True), (129, 1024, False),
+        ):
+            with self.subTest(rows=rows, max_routes=max_routes):
+                self.assertEqual(
+                    self.module._within_direct_window(
+                        *self._inputs(rows, 4096, 8, experts=288),
+                        cap, share_rows=True, max_routes=max_routes,
+                    ),
+                    ok,
+                )
 
 
 if __name__ == "__main__":

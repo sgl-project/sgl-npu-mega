@@ -1,66 +1,46 @@
 """Arg-time configuration gate: previous-first, warn-and-fall-back, never over-reject."""
 
-import unittest
 import ast
 import os
 import pathlib
 import subprocess
 import sys
+import unittest
+from importlib.util import find_spec
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
-try:  # NPU-only dependencies: the CPU unit gate must skip, not fail
-    import bladert  # noqa: F401
-    import torch_npu  # noqa: F401
-except Exception as exc:  # pragma: no cover - depends on the runner
-    raise unittest.SkipTest(f"requires bladert, torch_npu: {exc}") from exc
-
 from sgl_npu_mega.integration import arg_gate
 from sgl_npu_mega.integration.supported_models import SUPPORTED_MODELS
+from tests.unit._fixtures import make_server_cfg as _cfg
 
+_HAS_HOST = find_spec("sglang") is not None
+_requires_host = unittest.skipUnless(_HAS_HOST, "requires SGLang argument resolution")
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-
-
-def _cfg(**overrides):
-    base = dict(
-        device="npu",
-        enable_npu_megakernel=True,
-        page_size=128,
-        kv_cache_dtype="fp8_e4m3",
-        disaggregation_mode="null",
-        disable_overlap_schedule=False,
-        attn_dp_size=1,
-        pp_size=1,
-        dp_size=1,
-        ep_size=1,
-        attn_cp_size=1,
-        moe_dp_size=1,
-        dcp_size=1,
-        tp_size=8,
-        enable_return_routed_experts=False,
-        enable_return_indexer_topk=False,
-        enable_hisparse=False,
-        enable_hierarchical_cache=False,
-        enable_lora=False,
-        enable_two_batch_overlap=False,
-        speculative_adaptive=False,
-        enable_multi_layer_eagle=False,
-        speculative_use_rejection_sampling=False,
-        return_hidden_states_mode=None,
-        speculative_algorithm=None,
-        speculative_eagle_topk=None,
-        speculative_num_steps=None,
-        speculative_num_draft_tokens=None,
-        _model_config=NS(hf_config=NS(architectures=["GlmMoeDsaForCausalLM"])),
-    )
-    base.update(overrides)
-    return NS(**base)
 
 
 class ArgGateTests(unittest.TestCase):
     def setUp(self):
+        if not _HAS_HOST:
+            # These fixtures already carry resolved fields. Host override and
+            # installation tests below still require the real SGLang modules.
+            modules = {"sglang.srt.arg_groups.model_override_base": NS(resolved_view=lambda cfg: cfg)}
+            stub = patch.dict(sys.modules, modules)
+            stub.start()
+            self.addCleanup(stub.stop)
         arg_gate.reset_for_tests()
         self.addCleanup(arg_gate.reset_for_tests)
+
+    def test_flash_tp_and_speculative_limits(self):
+        model = NS(hf_config=NS(architectures=["Glm5NextForConditionalGeneration"]))
+        for tp in (1, 2, 4, 8):
+            cfg = _cfg(page_size=512, kv_cache_dtype="bfloat16", tp_size=tp, _model_config=model)
+            self.assertEqual(bool(arg_gate._failures(cfg)), tp != 8)
+        for steps in (0, 1, 5, 7, 8):
+            cfg = _cfg(page_size=512, kv_cache_dtype="bfloat16", _model_config=model,
+                       speculative_algorithm="NEXTN", speculative_eagle_topk=1,
+                       speculative_num_steps=steps, speculative_num_draft_tokens=steps + 1)
+            self.assertEqual(bool(arg_gate._failures(cfg)), steps in (0, 8))
 
     def test_previous_runs_before_the_gate(self):
         # `previous` is what fixes the configuration the gate reads: a gate that
@@ -153,6 +133,7 @@ class ArgGateTests(unittest.TestCase):
         arg_gate._around(server_args, previous)
         previous.assert_called_once_with(server_args)
 
+    @_requires_host
     def test_declarations_are_read_like_prepare_reads_them(self):
         # The raw record is not what `prepare` reads: resolution declares
         # page_size and the KV dtype over it. Reading the raw fields would
@@ -164,6 +145,7 @@ class ArgGateTests(unittest.TestCase):
         ]
         arg_gate._around(server_args, Mock())
 
+    @_requires_host
     def test_real_record_fields_are_all_readable(self):
         from sglang.srt.server_args import ServerArgs
 
@@ -181,6 +163,7 @@ class ArgGateTests(unittest.TestCase):
         self.assertEqual(caught.output[0].count("\n  - "), 1)
         self.assertIn("tp_size=2, expected 8", caught.output[0])
 
+    @_requires_host
     def test_host_mechanism_binds_the_wrapper(self):
         from sglang.srt.arg_groups import resolution_hooks
 
@@ -201,6 +184,7 @@ class ArgGateTests(unittest.TestCase):
         with self.assertLogs(arg_gate.logger, level="WARNING"):
             resolution_hooks.run_hook(handle_other_validations, _cfg(tp_size=2))
 
+    @_requires_host
     def test_repeated_install_registers_once(self):
         from sglang.srt.arg_groups import resolution_hooks
 
@@ -239,6 +223,7 @@ class ArgGateTests(unittest.TestCase):
         with patch.dict(sys.modules, {"sglang.srt.arg_groups.resolution_hooks": None}):
             self.assertFalse(arg_gate.install_arg_gate())
 
+    @_requires_host
     def test_unoverridable_step_degrades(self):
         with patch(
             "sglang.srt.arg_groups.resolution_hooks.register_resolution_hook",
@@ -246,6 +231,7 @@ class ArgGateTests(unittest.TestCase):
         ):
             self.assertFalse(arg_gate.install_arg_gate())
 
+    @_requires_host
     def test_registration_installs_the_gate(self):
         from sgl_npu_mega import register
 
@@ -262,10 +248,23 @@ class ArgGateTests(unittest.TestCase):
             set(SUPPORTED_MODELS),
         )
 
+    @_requires_host
     def test_supported_table_entry_is_the_glm52_spec_constraints(self):
         from sgl_npu_mega.models.glm52.spec import GLM52
+        from sgl_npu_mega.models.glm53_flash.glm53_flash_spec import GLM53_FLASH
 
         self.assertIs(GLM52, SUPPORTED_MODELS["GlmMoeDsaForCausalLM"].constraints)
+        self.assertIs(GLM53_FLASH, SUPPORTED_MODELS["Glm5NextForConditionalGeneration"].constraints)
+        self.assertEqual(SUPPORTED_MODELS["Glm5NextForConditionalGenerationNextN"].constraints.min_spec_steps, 2)
+        enable = Mock()
+        cfg = _cfg(
+            page_size=512,
+            kv_cache_dtype="bfloat16",
+            tp_size=8,
+            _model_config=NS(hf_config=NS(architectures=["Glm5NextForConditionalGeneration"])),
+        )
+        arg_gate._around(cfg, enable)
+        enable.assert_called_once_with(cfg)
 
     def test_gate_imports_no_device_stack(self):
         for path in (
@@ -286,6 +285,7 @@ class ArgGateTests(unittest.TestCase):
                         root, ("torch", "bladert"), f"{path.name} imports {module}"
                     )
 
+    @_requires_host
     def test_importing_and_installing_stays_torch_free(self):
         source = (
             "import sys;"
@@ -304,6 +304,21 @@ class ArgGateTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_flash_draft_role_rejects_one_step(self):
+        cfg = _cfg(
+            page_size=512,
+            kv_cache_dtype="bfloat16",
+            speculative_algorithm="NEXTN",
+            speculative_eagle_topk=1,
+            speculative_num_steps=1,
+            speculative_num_draft_tokens=2,
+            max_running_requests=1,
+            _model_config=NS(
+                hf_config=NS(architectures=["Glm5NextForConditionalGenerationNextN"])
+            ),
+        )
+        self.assertTrue(arg_gate._failures(cfg))
 
 
 if __name__ == "__main__":

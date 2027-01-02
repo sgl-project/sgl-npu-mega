@@ -21,9 +21,27 @@ class ModelConstraints:
     kv_cache_dtype: str
     tp_size: int
     max_window: int | None = None
+    min_spec_steps: int = 2
+    max_spec_steps: int | None = None
+    kv_cache_dtypes: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.kv_cache_dtypes and self.kv_cache_dtype not in self.kv_cache_dtypes:
+            raise ValueError(
+                f"kv_cache_dtype={self.kv_cache_dtype!r} is not in declared kv_cache_dtypes={self.kv_cache_dtypes}"
+            )
+        if self.min_spec_steps < 1:
+            raise ValueError(f"min_spec_steps={self.min_spec_steps!r} must be >= 1")
+        if self.max_spec_steps is not None and self.max_spec_steps < self.min_spec_steps:
+            raise ValueError(
+                f"max_spec_steps={self.max_spec_steps!r} < min_spec_steps={self.min_spec_steps!r}"
+            )
+
+    def declared_kv_cache_dtypes(self) -> tuple[str, ...]:
+        return self.kv_cache_dtypes or (self.kv_cache_dtype,)
 
 
-def open_native_capture():
+def open_native_capture(*, extra_native_ops=None):
     """Capture native tiles with static or dynamic scheduling on Ascend950."""
     import torch
     from bladert.graph.capture import MegaCapture, UnsupportedNativeCapture
@@ -32,7 +50,8 @@ def open_native_capture():
 
     if SCHEDULING_MODE not in ("static", "dynamic") or not torch.npu.get_device_name().startswith("Ascend950"):
         raise UnsupportedNativeCapture("Native tiles require static or dynamic scheduling on Ascend950")
-    return MegaCapture(native_ops=TORCH_CAPTURE)
+    native_ops = TORCH_CAPTURE if extra_native_ops is None else {**TORCH_CAPTURE, **extra_native_ops}
+    return MegaCapture(native_ops=native_ops)
 
 
 @lru_cache(None)
@@ -84,9 +103,11 @@ def serving_config_failures(
             f"page_size={page_size}, expected {constraints.page_size}"
         )
     kv_cache_dtype = getattr(args, "kv_cache_dtype", None)
-    if kv_cache_dtype != constraints.kv_cache_dtype:
+    dtypes = constraints.declared_kv_cache_dtypes()
+    if kv_cache_dtype not in dtypes:
+        expected = repr(dtypes[0]) if len(dtypes) == 1 else f"one of {dtypes}"
         failures.append(
-            f"kv_cache_dtype={kv_cache_dtype!r}, expected {constraints.kv_cache_dtype!r}"
+            f"kv_cache_dtype={kv_cache_dtype!r}, expected {expected}"
         )
     disaggregation_mode = getattr(args, "disaggregation_mode", "null")
     if disaggregation_mode not in ("null", "decode"):
@@ -133,7 +154,9 @@ def serving_config_failures(
     if algorithm is not None and not (
         algorithm in ("NEXTN", "EAGLE")
         and topk == 1
-        and (num_steps or 0) > 1
+        and type(num_steps) is int
+        and num_steps >= constraints.min_spec_steps
+        and (constraints.max_spec_steps is None or num_steps <= constraints.max_spec_steps)
         and num_draft_tokens == num_steps + 1
     ):
         failures.append(
@@ -145,8 +168,17 @@ def serving_config_failures(
     return failures
 
 
-def is_plain_greedy(batch):
-    """Return ``True`` when the batch is greedy-only and has no logit edits."""
+def sampling_supported(batch):
+    """Return ``True`` when MK may serve this batch and SGLang samples its logits.
+
+    MK replays the whole network and hands full logits back, so the host
+    sampler runs unchanged: temperature, top-k / top-p / min-p and per-row
+    seeds all work, and a non-greedy batch is admitted like a greedy one.
+    What stays declined is everything MK does not stage or produce: embedding
+    overrides, logprobs, sampling masks, and the stages that edit logits before
+    the sampler reads them (grammar, watermark, penalties, logit_bias, custom
+    logit processors).
+    """
     sampling = batch.sampling_info
     if (
         sampling is None
@@ -160,14 +192,12 @@ def is_plain_greedy(batch):
     facts = getattr(sampling, "facts", None)
     if facts is not None:
         return (
-            facts.all_greedy
-            and not facts.edits_logits
+            not facts.edits_logits
             and sampling.sampling_mask_batch_indices is None
         )
 
     return (
-        sampling.is_all_greedy
-        and not any(getattr(sampling, "return_sampling_masks", None) or ())
+        not any(getattr(sampling, "return_sampling_masks", None) or ())
         and not getattr(sampling, "grammars", None)
         and not getattr(sampling, "has_custom_logit_processor", False)
         and getattr(sampling, "logit_bias", None) is None
@@ -177,6 +207,15 @@ def is_plain_greedy(batch):
             getattr(sampling, "penalizer_orchestrator", None), "is_required", False
         )
     )
+
+
+def is_plain_greedy(batch):
+    """Keep greedy-only admission for bridges that do not opt into host sampling."""
+    if not sampling_supported(batch):
+        return False
+    sampling = batch.sampling_info
+    facts = getattr(sampling, "facts", None)
+    return facts.all_greedy if facts is not None else sampling.is_all_greedy
 
 
 def _round_pow2(value):
@@ -239,10 +278,15 @@ def _model_context_length(args) -> int:
         if not cfg_path.is_file():
             return 0
         data = json.loads(cfg_path.read_text(encoding="utf-8"))
-        for key in ("max_position_embeddings", "max_seq_len", "n_positions"):
-            value = data.get(key)
-            if isinstance(value, int) and value > 0:
-                return value
+        if not isinstance(data, dict):
+            return 0
+        for source in (data, data.get("text_config")):
+            if not isinstance(source, dict):
+                continue
+            for key in ("max_position_embeddings", "max_seq_len", "n_positions"):
+                value = source.get(key)
+                if isinstance(value, int) and value > 0:
+                    return value
     except (OSError, ValueError, TypeError):
         return 0
     return 0
@@ -296,17 +340,52 @@ def page_slots():
     return geometry[0]
 
 
+def cpu_seq_lens_values(lengths):
+    """Unpack CPU integer sequence lengths without triggering implicit D2H copies."""
+    if lengths is None:
+        return None
+    dev = getattr(lengths, "device", None)
+    if dev is not None:
+        if dev != "cpu" and getattr(dev, "type", None) != "cpu":
+            return None
+        if hasattr(lengths, "numel"):
+            vals = () if lengths.numel() == 0 else lengths.reshape(-1).tolist()
+        else:
+            flat = lengths.reshape(-1) if callable(getattr(lengths, "reshape", None)) else lengths
+            raw = flat.tolist()
+            vals = (raw,) if type(raw) is int else raw
+    elif hasattr(lengths, "tolist") and not isinstance(lengths, (list, tuple)):
+        flat = lengths.reshape(-1) if callable(getattr(lengths, "reshape", None)) else lengths
+        raw = flat.tolist()
+        vals = (raw,) if type(raw) is int else raw
+    elif isinstance(lengths, (list, tuple)):
+        vals = lengths
+    else:
+        return None
+    return tuple(vals) if isinstance(vals, (list, tuple)) and all(type(v) is int for v in vals) else None
+
+
+_UNSET = object()
+
+
 def window_fits(
     batch,
     ahead,
     *,
     positive=False,
     max_window: int | None = None,
+    values=_UNSET,
+    live_count: int | None = None,
 ):
-    """Return ``True`` when every sequence fits the paged window after ``ahead`` tokens."""
-    lengths = batch.seq_lens_cpu
-    if lengths is None or len(lengths) == 0:
+    """Return ``True`` when every active sequence fits the paged window after ``ahead`` tokens."""
+    if values is _UNSET:
+        values = cpu_seq_lens_values(batch.seq_lens_cpu)
+    if not values:
         return False
+    if live_count is not None:
+        if live_count <= 0 or live_count > len(values):
+            return False
+        values = values[:live_count]
     if max_window is None:
         geometry = _server_geometry()
         max_window = (
@@ -314,9 +393,6 @@ def window_fits(
             if geometry is None
             else geometry[0] * geometry[1]
         )
-    values = lengths.reshape(-1).tolist() if hasattr(lengths, "reshape") else (
-        lengths.tolist() if hasattr(lengths, "tolist") else lengths
-    )
     low = int(positive)
     high = max_window - ahead
     return all(low <= length <= high for length in values)

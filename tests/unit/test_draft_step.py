@@ -396,21 +396,27 @@ class StepwiseDispatchTests(unittest.TestCase):
         batch = self._round_batch(binding, size=2)
         with (
             patch.object(draft, "_can_run_stepwise_draft", wraps=draft._can_run_stepwise_draft) as eligible,
-            patch.object(draft, "all_admit", return_value=True) as vote,
+            patch.object(draft, "admit_replay", return_value=True) as vote,
             patch.object(draft, "_run_step", return_value="mk") as step,
         ):
             self.assertFalse(graph_runner.can_run_graph(batch))
             self.assertEqual(
                 worker.draft_forward(batch, greedy=True), ["mk"] * (binding.steps - 1)
             )
-            step.assert_called_with(model_runner, batch, backend=backend, unit=unit)
+            step.assert_called_with(
+                model_runner,
+                batch,
+                backend=backend,
+                unit=unit,
+                shape_key=backend.get_draft_step_graph.call_args.args[0],
+            )
             self.assertEqual(step.call_count, binding.steps - 1)
             self.assertEqual(model_runner.forward(batch).logits_output, "stock")
             self.assertEqual(
                 worker.draft_forward(batch, greedy=True), ["stock"] * (binding.steps - 1)
             )
             eligible.assert_called_once_with(binding, batch)
-            vote.assert_called_once_with(True)
+            vote.assert_called_once_with("always", True, None)
             backend.get_draft_step_graph.assert_called_once()
 
     def test_round_votes_on_session_readiness_and_honors_peer_decline(self):
@@ -423,14 +429,14 @@ class StepwiseDispatchTests(unittest.TestCase):
                     npu_binding=binding, get_draft_step_graph=Mock(return_value=unit)
                 )
                 worker, _, graph_runner = self._runtime(binding, backend=backend)
-                with patch.object(draft, "all_admit", return_value=False) as vote:
+                with patch.object(draft, "admit_replay", return_value=False) as vote:
                     self.assertTrue(graph_runner.can_run_graph(batch))
                     self.assertEqual(
                         worker.draft_forward(batch, greedy=False),
                         ["stock"] * (binding.steps - 1),
                     )
                 backend.get_draft_step_graph.assert_called_once()
-                vote.assert_called_once_with(unit is not None)
+                vote.assert_called_once_with("always", unit is not None, None)
 
     def test_pd_round_votes_on_draft_kv_generation(self):
         binding = self._binding(pd_decode=True)
@@ -455,18 +461,18 @@ class StepwiseDispatchTests(unittest.TestCase):
                 if generation is not None:
                     reqs[1].npu_draft_kv_generation = generation
 
-                with patch.object(draft, "all_admit", return_value=admitted) as vote:
+                with patch.object(draft, "admit_replay", return_value=admitted) as vote:
                     can_run = worker.draft(NS(reqs=reqs, forward_batch=forward_batch))
-                vote.assert_called_once_with(generation == 2)
+                vote.assert_called_once_with("always", generation == 2, None)
                 self.assertEqual(backend.get_draft_step_graph.call_count, int(generation == 2))
                 self.assertEqual(can_run, not admitted and native_graph)
                 self.assertEqual(hasattr(forward_batch, "_npu_mk_draft_step"), admitted)
                 self.assertEqual(stock_can_run.call_count, int(not admitted))
 
                 if admitted:
-                    with patch.object(draft, "all_admit", side_effect=bool) as vote:
+                    with patch.object(draft, "admit_replay", side_effect=lambda _m, ok, err=None: bool(ok)) as vote:
                         self.assertTrue(runner.can_run_graph(forward_batch))
-                    vote.assert_called_once_with(False)
+                    vote.assert_called_once_with("always", False, None)
                     self.assertFalse(hasattr(forward_batch, "_npu_mk_draft_step"))
 
     def test_pd_dispatch_clears_requests_after_an_exception(self):
@@ -475,12 +481,12 @@ class StepwiseDispatchTests(unittest.TestCase):
         worker, _, runner = self._runtime(binding, backend=backend)
         batch = self._round_batch(binding)
         request = NS(retraction_count=1, npu_draft_kv_generation=1)
-        with patch.object(draft, "all_admit", side_effect=RuntimeError("vote failed")):
+        with patch.object(draft, "admit_replay", side_effect=RuntimeError("vote failed")):
             with self.assertRaisesRegex(RuntimeError, "vote failed"):
                 worker.draft(NS(reqs=[request], forward_batch=batch))
-        with patch.object(draft, "all_admit", side_effect=bool) as vote:
+        with patch.object(draft, "admit_replay", side_effect=lambda _m, ok, err=None: bool(ok)) as vote:
             self.assertTrue(runner.can_run_graph(batch))
-            vote.assert_called_once_with(False)
+            vote.assert_called_once_with("always", False, None)
         self.assertFalse(hasattr(batch, "_npu_mk_draft_step"))
 
     def test_stock_worker_samples_each_step_from_mk_logits(self):

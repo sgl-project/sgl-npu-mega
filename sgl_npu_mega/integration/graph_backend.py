@@ -16,15 +16,37 @@ from sglang.srt.model_executor.forward_context import (
 )
 
 from .env import env_int, warmup_enabled
-from .routing import TargetRoute, agree_target_route, all_admit
+from .routing import TargetRoute, admit_replay, agree_target_route, all_admit
 
 logger = logging.getLogger(__name__)
+_NO_SHAPE = object()
 
 
 def _session_warmup_count() -> int:
     if not warmup_enabled("SGLANG_NPU_MK_SESSION_WARMUP"):
         return 0
     return max(0, env_int("SGLANG_NPU_MK_SESSION_WARMUP_COUNT", default=1))
+
+
+def close_session_unit(unit):
+    """Close a BladeRT GraphUnit or custom session wrapper exposing ``close()``."""
+    if unit is None:
+        return
+    direct = getattr(type(unit), "close", None)
+    if callable(direct):
+        direct(unit)
+        return
+    runtimes = getattr(unit, "segment_runtimes", None)
+    if not isinstance(runtimes, (list, tuple)):
+        runtimes = [getattr(unit, "runtime", None)]
+    seen = set()
+    for runtime in runtimes:
+        if runtime is None or id(runtime) in seen:
+            continue
+        seen.add(id(runtime))
+        close = getattr(runtime, "close", None)
+        if close is not None:
+            close()
 
 
 class MegaGraphBackend(NPUCudaGraphBackend):
@@ -42,6 +64,43 @@ class MegaGraphBackend(NPUCudaGraphBackend):
         self._step_sessions = {}
         self._session_seed_topk = {}
         self._output_copies = {}
+        self._output_copy_shapes = {}
+
+    def has_target_sessions(self) -> bool:
+        """返回后端当前是否持有已发布的通用或短上下文 Session。"""
+        return bool(self._sessions or self._short_sessions)
+
+    @staticmethod
+    def _bridge_hook(bridge, name: str):
+        return getattr(bridge, name) if bridge is not None and getattr(type(bridge), name, None) is not None else None
+
+    def _safe_close_unit(self, unit, *, sync: bool = True):
+        if unit is None:
+            return
+        if sync:
+            try:
+                self._device_module.synchronize()
+            except Exception:  # pylint: disable=broad-exception-caught
+                logger.exception("Device synchronize failed during MK session rollback")
+        try:
+            self._close_unit(unit)
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.exception("Failed to close MK session during rollback")
+
+    def _evict_output_copies(self, shape_key):
+        copies = getattr(self, "_output_copies", None)
+        if not copies:
+            return
+        tracked = getattr(self, "_output_copy_shapes", None)
+        if tracked is not None:
+            for key in tracked.pop(shape_key, ()):
+                copies.pop(key, None)
+        for key in tuple(copies):
+            if key == shape_key or (
+                isinstance(key, tuple)
+                and ((len(key) >= 1 and key[0] == shape_key) or (len(key) >= 2 and key[1] == shape_key))
+            ):
+                del copies[key]
 
     def capture_one(
         self, shape_key, forward_fn, capture_inputs=None, post_warmup_hook=None
@@ -67,14 +126,17 @@ class MegaGraphBackend(NPUCudaGraphBackend):
                 hooks = runner.model_runner.capture_head_hooks
                 hook = remember_batch
             else:
-                hooks = runner.model_runner.capture_tail_hooks
+                hooks = getattr(getattr(runner, "model_runner", None), "capture_tail_hooks", None)
                 hook = remember_draft_batch
 
-            hooks.append(hook)
-            try:
+            if hooks is not None:
+                hooks.append(hook)
+                try:
+                    capture_native()
+                finally:
+                    hooks.remove(hook)
+            else:
                 capture_native()
-            finally:
-                hooks.remove(hook)
 
         route = TargetRoute.HOST
         if batch is not None:
@@ -103,27 +165,66 @@ class MegaGraphBackend(NPUCudaGraphBackend):
         # Keep the SGLang graph for batches declined by the plugin.
         if capture_inputs is not None:
             capture_native()
+        bridge = getattr(self.npu_binding, "bridge", None)
         if route:
-            # The short verification graph needs more scratch space. Build it
-            # first so the generic graph can reuse the same arena allocation.
-            short_first = route == TargetRoute.SHORT and self.npu_binding.role == "target"
-            if short_first:
-                self._capture_session(shape_key, batch, short=True)
-            try:
-                self._capture_session(shape_key, batch)
-            except Exception:
-                if short_first and shape_key in self._short_sessions:
-                    orphan = self._short_sessions.pop(shape_key)
-                    self._device_module.synchronize()
-                    self._close_unit(orphan)
-                raise
-            if short_first and shape_key not in self._sessions and shape_key in self._short_sessions:
+            prepare_capture = self._bridge_hook(bridge, "prepare_capture")
+            if prepare_capture is not None:
+                prep_ok = False
+                prep_err = None
+                try:
+                    prep_ok = bool(
+                        prepare_capture(
+                            self,
+                            shape_key,
+                            batch,
+                            mode=self._execution_mode(batch),
+                            route=route,
+                            runner=self._decode_runner,
+                        )
+                    )
+                except Exception as exc:  # pylint: disable=broad-exception-caught
+                    prep_err = exc
+                try:
+                    prep_admitted = admit_replay("always", prep_ok, prep_err, fatal=True)
+                except Exception:
+                    self._evict_shape(shape_key)
+                    raise
+                if not prep_admitted:
+                    self._evict_shape(shape_key)
+                    route = TargetRoute.HOST
+        else:
+            self._evict_shape(shape_key)
+        if route:
+            if route == TargetRoute.GENERIC and shape_key in self._short_sessions:
                 orphan = self._short_sessions.pop(shape_key)
-                self._device_module.synchronize()
-                self._close_unit(orphan)
-            if route == TargetRoute.SHORT and not short_first:
-                self._capture_session(shape_key, batch, short=True)
-            self._prewarm_serving_staging(batch, short=route == TargetRoute.SHORT)
+                self._safe_close_unit(orphan)
+            # The short verification graph needs more scratch space. Build it
+            # first so the generic graph can reuse the same arena allocation
+            # unless the model bridge opts into capturing the generic graph first.
+            short_first = (
+                route == TargetRoute.SHORT
+                and self.npu_binding.role == "target"
+                and self._bridge_hook(bridge, "short_capture_first") is not False
+            )
+            hook_kw = {"post_warmup_hook": post_warmup_hook} if post_warmup_hook is not None else {}
+            if short_first:
+                self._capture_session(shape_key, batch, short=True, **hook_kw)
+            try:
+                self._capture_session(shape_key, batch, **hook_kw)
+            except Exception:
+                if shape_key in self._short_sessions:
+                    self._safe_close_unit(self._short_sessions.pop(shape_key))
+                raise
+            if shape_key not in self._sessions and shape_key in self._short_sessions:
+                self._safe_close_unit(self._short_sessions.pop(shape_key))
+            if route == TargetRoute.SHORT and not short_first and shape_key in self._sessions:
+                self._capture_session(shape_key, batch, short=True, **hook_kw)
+            if (
+                shape_key in self._sessions
+                or shape_key in self._short_sessions
+                or shape_key in self._step_sessions
+            ):
+                self._prewarm_serving_staging(batch, short=shape_key in self._short_sessions)
         memory_after = self._device_module.memory_allocated()
         allocated_delta = (
             memory_after - memory_before
@@ -138,40 +239,78 @@ class MegaGraphBackend(NPUCudaGraphBackend):
         )
 
     @contextmanager
-    def _borrow_capture_kv(self, batch_size, tokens_per_request):
+    def _borrow_capture_kv(self, batch_size, tokens_per_request, *, admit=None):
         """Borrow whole KV pages per request until capture and tuning finish."""
-        allocator = self._decode_runner.model_runner.token_to_kv_pool_allocator
-        page_size = allocator.page_size
-        slots_per_request = (
-            (tokens_per_request + page_size - 1) // page_size * page_size
-        )
-        slots = allocator.alloc(batch_size * slots_per_request)
+        vote = all_admit if admit is None else admit
+        allocator = slots = request_table = error = None
         try:
-            if not all_admit(slots is not None):
+            try:
+                allocator = self._decode_runner.model_runner.token_to_kv_pool_allocator
+                page_size = allocator.page_size
+                slots_per_request = (tokens_per_request + page_size - 1) // page_size * page_size
+                slots = allocator.alloc(batch_size * slots_per_request)
+                if slots is not None:
+                    request_table = slots.reshape(batch_size, slots_per_request)
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+                error = exc
+            if not vote(error is None):
+                if error is not None:
+                    raise error
+                raise RuntimeError("MK capture KV allocation failed on a TP rank")
+            if not vote(slots is not None):
                 yield None
                 return
-            yield slots.reshape(batch_size, slots_per_request)
+            yield request_table
         finally:
-            if slots is not None:
+            if slots is not None and allocator is not None:
                 self._device_module.synchronize()
                 allocator.free(slots)
 
-    def _capture_session(self, shape_key, batch, *, short=False):
+    def _evict_shape(self, shape_key):
+        """Close and remove any cached sessions and output buffers for ``shape_key``."""
+        synced = False
+        for sessions in (self._short_sessions, self._sessions, self._step_sessions):
+            previous = sessions.pop(shape_key, None)
+            if previous is not None:
+                self._safe_close_unit(previous, sync=not synced)
+                synced = True
+        self._seed_topk_flags().pop(shape_key, None)
+        self._evict_output_copies(shape_key)
+
+    def _capture_session(self, shape_key, batch, *, short=False, post_warmup_hook=None):
         """Record and calibrate a Session before publishing it for replay."""
         mode = self._execution_mode(batch)
         role = mode + ("_short" if short else "")
         variant = TargetRoute.SHORT if short else TargetRoute.GENERIC
+        capture_custom = self._bridge_hook(self.npu_binding.bridge, "capture_session")
         unit = None
+        if capture_custom is not None:
+            unit = capture_custom(
+                self, shape_key, batch, mode=mode, variant=variant,
+                post_warmup_hook=post_warmup_hook, runner=self._decode_runner,
+                generic=self._sessions.get(shape_key), short_shapes=tuple(self._short_sessions),
+                borrow_kv=self._borrow_capture_kv, synchronize=self._device_module.synchronize,
+            )
+            return self._publish_session(shape_key, batch, mode, role, short, unit)
         with self.npu_binding.bridge.stage_capture_batch(
             batch, mode=mode, steps=self.npu_binding.steps,
             borrow_kv=self._borrow_capture_kv,
         ) as prepared:
             if prepared is not None:
-                record = self._make_session_recorder(prepared, mode=mode, variant=variant)
-                if record is not None:
-                    unit = self._capture_unit(record, role)
+                capture_err = None
+                try:
+                    record = self._make_session_recorder(prepared, mode=mode, variant=variant)
+                    if record is not None:
+                        unit = self._capture_unit(record, role)
+                except Exception as exc:  # pylint: disable=broad-exception-caught
+                    capture_err = exc
+                try:
+                    captured = admit_replay("always", unit is not None, capture_err, fatal=True)
+                except Exception:
+                    self._safe_close_unit(unit)
+                    raise
                 # Every rank must reach calibration for the same Session.
-                if all_admit(unit is not None):
+                if captured:
                     try:
                         if getattr(unit.runtime, '_static_scheduling', True):
                             unit.runtime.warmup_static()
@@ -181,25 +320,31 @@ class MegaGraphBackend(NPUCudaGraphBackend):
                         ):
                             self.npu_binding.hit("warmup_replay_" + role)
                     except Exception:
-                        self._device_module.synchronize()
-                        self._close_unit(unit)
+                        self._safe_close_unit(unit)
                         raise
                 elif unit is not None:
-                    self._device_module.synchronize()
-                    self._close_unit(unit)
+                    self._safe_close_unit(unit)
                     unit = None
             else:
                 logger.warning(
                     "Ascend MK %s has no scratch KV for shape=%s", role, shape_key
                 )
+        return self._publish_session(shape_key, batch, mode, role, short, unit)
+
+    def _publish_session(self, shape_key, batch, mode, role, short, unit):
         if mode == "draft_decode_step":
             sessions = self._step_sessions
         else:
             sessions = self._short_sessions if short else self._sessions
         previous = sessions.get(shape_key)
         if previous is not None and previous is not unit:
-            self._device_module.synchronize()
-            self._close_unit(previous)
+            try:
+                self._device_module.synchronize()
+                self._close_unit(previous)
+            except Exception:
+                self._safe_close_unit(unit)
+                raise
+            self._evict_output_copies(shape_key)
         if unit is None:
             sessions.pop(shape_key, None)
             if mode == "draft_decode" and not short:
@@ -307,21 +452,7 @@ class MegaGraphBackend(NPUCudaGraphBackend):
         ):
             return make_recorder()
 
-    @staticmethod
-    def _close_unit(unit):
-        if unit is None:
-            return
-        runtimes = getattr(unit, "segment_runtimes", None)
-        if not isinstance(runtimes, (list, tuple)):
-            runtimes = [getattr(unit, "runtime", None)]
-        seen = set()
-        for runtime in runtimes:
-            if runtime is None or id(runtime) in seen:
-                continue
-            seen.add(id(runtime))
-            close = getattr(runtime, "close", None)
-            if close is not None:
-                close()
+    _close_unit = staticmethod(close_session_unit)
 
     def _session_or_none(self, capture, unit, role):
         """Keep the unit only after the model record stays one segment."""
@@ -359,7 +490,34 @@ class MegaGraphBackend(NPUCudaGraphBackend):
             return "draft_decode"
         return "draft_decode_step"
 
+    def prepare_replay(self, forward_batch):
+        """Leave host batch loading enabled when the bridge depends on it."""
+        bridge = getattr(self.npu_binding, "bridge", None)
+        if forward_batch is not None and (hook := self._bridge_hook(bridge, "before_host_load_batch")) is not None:
+            hook(self, self._decode_runner, forward_batch)
+        if self._bridge_hook(bridge, "skip_host_load_batch") is False:
+            return False
+        prepare = getattr(super(), "prepare_replay", None)
+        return prepare(forward_batch) if prepare is not None else False
+
     def replay(self, shape_key, static_forward_batch, **kwargs):
+        bridge = getattr(self.npu_binding, "bridge", None)
+        prepare = self._bridge_hook(bridge, "prepare_replay")
+        if prepare is not None and static_forward_batch is not None:
+            decision = prepare(
+                self,
+                shape_key,
+                static_forward_batch,
+                runner=self._decode_runner,
+                generic=self._sessions.get(shape_key),
+                short=self._short_sessions.get(shape_key),
+            )
+            if decision is None:
+                return super().replay(shape_key, static_forward_batch, **kwargs)
+            unit, variant = decision
+            if self.npu_binding.role == "target":
+                return self._replay_target(shape_key, static_forward_batch, unit, variant=variant)
+            return self._replay_fused_draft(shape_key, static_forward_batch, unit)
         if self.npu_binding.role == "target" and static_forward_batch is not None:
             batch = static_forward_batch
             # SGLang can pad to the capture bucket. MK stages the live batch.
@@ -431,7 +589,11 @@ class MegaGraphBackend(NPUCudaGraphBackend):
             variant=variant,
             steps=binding.steps,
             shape_key=shape_key,
-            copy_output=self._copy_output,
+            copy_output=(
+                (lambda key, tensor, *, dtype=None: self._copy_output_for_shape(shape_key, key, tensor, dtype=dtype))
+                if shape_key is not None
+                else self._copy_output
+            ),
         )
         role = mode
         if mode == "target_verify" and variant == TargetRoute.SHORT:
@@ -439,7 +601,10 @@ class MegaGraphBackend(NPUCudaGraphBackend):
         binding.hit("replay_" + role)
         return result
 
-    def _copy_output(self, key, tensor, *, dtype=None):
+    def _copy_output_for_shape(self, shape_key, key, tensor, *, dtype=None):
+        return self._copy_output(key, tensor, dtype=dtype, shape_key=shape_key)
+
+    def _copy_output(self, key, tensor, *, dtype=None, shape_key=_NO_SHAPE):
         """Keep two generations per output key for overlapping decode steps.
 
         Replay outputs stay isolated from the Session. Each key alternates
@@ -448,15 +613,23 @@ class MegaGraphBackend(NPUCudaGraphBackend):
         """
         dtype = tensor.dtype if dtype is None else dtype
         copies = self._output_copies
-        if key not in copies:
-            copies[key] = ([torch.empty_like(tensor, dtype=dtype),
-                            torch.empty_like(tensor, dtype=dtype)], 0)
-        buffers, index = copies[key]
+        entry = copies.get(key)
+        if entry is None:
+            entry = copies[key] = [
+                (torch.empty_like(tensor, dtype=dtype), torch.empty_like(tensor, dtype=dtype)), 0, _NO_SHAPE,
+            ]
+        buffers, index, last_shape = entry
+        if shape_key is not _NO_SHAPE and shape_key != last_shape:
+            tracked = getattr(self, "_output_copy_shapes", None)
+            if tracked is None:
+                tracked = self._output_copy_shapes = {}
+            tracked.setdefault(shape_key, set()).add(key)
+            entry[2] = shape_key
         result = buffers[index]
         if result.shape != tensor.shape or result.dtype != dtype or result.device != tensor.device:
             raise RuntimeError("Captured output contract changed; rebuild the graph")
         result.copy_(tensor)
-        copies[key] = (buffers, 1 - index)
+        entry[1] = 1 - index
         return result
 
     def _seed_topk_flags(self):
@@ -489,25 +662,66 @@ class MegaGraphBackend(NPUCudaGraphBackend):
         """Return the recorded single-step draft session for ``shape_key``."""
         return self._step_sessions.get(shape_key)
 
-    def execute_draft_step(self, unit, batch):
+    def execute_draft_step(self, unit, batch, *, shape_key=None):
         """Replay one recorded draft step and return its recurrent hidden states.
 
         Runs inside the host's per-step forward context, which already carries
         the draft attention backend and this step's ``ForwardBatch``.
         """
-        return self._replay_session(unit, batch, mode="draft_decode_step")
+        return self._replay_session(
+            unit,
+            batch,
+            mode="draft_decode_step",
+            shape_key=shape_key,
+        )
 
     def cleanup(self):
-        if self._sessions or self._short_sessions or self._step_sessions:
-            self._device_module.synchronize()
-            for sessions in (
-                self._sessions,
-                self._short_sessions,
-                self._step_sessions,
-            ):
-                for unit in sessions.values():
-                    self._close_unit(unit)
-                sessions.clear()
-        self._seed_topk_flags().clear()
-        self._output_copies.clear()
-        super().cleanup()
+        primary_error = None
+        try:
+            if self._sessions or self._short_sessions or self._step_sessions:
+                try:
+                    self._device_module.synchronize()
+                except Exception as exc:  # pylint: disable=broad-exception-caught
+                    primary_error = exc
+                    logger.exception("Device synchronize failed during graph cleanup")
+                errors = []
+                for sessions in (
+                    self._short_sessions,
+                    self._sessions,
+                    self._step_sessions,
+                ):
+                    for key, unit in tuple(sessions.items()):
+                        try:
+                            self._close_unit(unit)
+                            del sessions[key]
+                        except Exception as exc:  # pylint: disable=broad-exception-caught
+                            errors.append((key, exc))
+                            logger.exception("Failed to close MK session for %s", key)
+                if errors:
+                    primary_error = RuntimeError(
+                        f"Graph cleanup failed for {[key for key, _ in errors]}"
+                    )
+                    primary_error.__cause__ = errors[0][1]
+                    raise primary_error
+                if primary_error is not None:
+                    raise primary_error
+        finally:
+            bridge = getattr(getattr(self, "npu_binding", None), "bridge", None)
+            cleanup_errors = []
+            if (on_cleanup_fn := self._bridge_hook(bridge, "on_cleanup")) is not None:
+                try:
+                    on_cleanup_fn(self)
+                except Exception as exc:  # pylint: disable=broad-exception-caught
+                    cleanup_errors.append(exc)
+                    logger.exception("Model bridge on_cleanup hook failed")
+            self._seed_topk_flags().clear()
+            self._output_copies.clear()
+            if (tracked := getattr(self, "_output_copy_shapes", None)) is not None:
+                tracked.clear()
+            try:
+                super().cleanup()
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+                cleanup_errors.append(exc)
+                logger.exception("Parent graph cleanup failed")
+            if primary_error is None and cleanup_errors:
+                raise cleanup_errors[0]

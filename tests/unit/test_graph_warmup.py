@@ -114,7 +114,7 @@ class SessionWarmupTests(unittest.TestCase):
 
         backend.npu_binding.bridge.stage_capture_batch = stage
         backend.npu_binding.bridge.replay.side_effect = lambda *a, **k: events.append("replay")
-        with patch.object(graph, "all_admit", return_value=True):
+        with patch.object(graph, "admit_replay", return_value=True):
             backend._capture_session("k", Mock())
             self.assertEqual(events, ["open", "replay", "close"])
             self.assertIs(backend._sessions["k"], unit)
@@ -182,7 +182,7 @@ class ScratchStagingAndPrewarmTests(unittest.TestCase):
         # Peer decline returns scratch immediately; clear_warmup_prefix only touches allocated rows.
         slots = torch.arange(128, 256)
         backend, allocator = _warmup_backend(slots)
-        with patch.object(graph, "all_admit", return_value=False):
+        with patch.object(graph, "all_admit", side_effect=[True, False]):
             with backend._borrow_capture_kv(1, 2) as table:
                 self.assertIsNone(table)
         self.assertIs(allocator.free.call_args.args[0], slots)

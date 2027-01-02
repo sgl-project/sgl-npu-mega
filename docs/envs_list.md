@@ -45,9 +45,9 @@ Do not enable these switches during latency benchmarks or production serving:
 
 | Script | Variables |
 | --- | --- |
-| `scripts/build.sh` | `PYTHON`, `JOBS`, `ENABLE_PRE_DISPATCH`, `ENABLE_PLATFORM_A5` |
-| `scripts/set_env.sh` | `CANN_DIR`, `ASCEND_TOOLKIT_HOME`, `SG`, `ARCH_PREFIX`, `PYTHONPATH`, `SCHEDULING_MODE` |
-| `scripts/launch.sh` | `MODEL` (required), `STEPS`, `MEM`, `CONTEXT_LENGTH`, `HOST`, `PORT`, `PYTHON`, `MAX_RUNNING_REQUESTS`, `CUDA_GRAPH_BS` |
+| `scripts/build.sh` | `PYTHON`, `JOBS`, `ENABLE_PRE_DISPATCH` |
+| `scripts/set_env.sh` | `CANN_DIR`, `ASCEND_TOOLKIT_HOME`, `ASCEND_HOME_PATH`, `SG`, `ARCH_PREFIX`, `PYTHONPATH`, `SCHEDULING_MODE` |
+| `scripts/launch.sh` | `MODEL` (required), `MODEL_PROFILE`, `KV_CACHE_DTYPE`, `STEPS`, `MEM`, `CONTEXT_LENGTH`, `HOST`, `PORT`, `PYTHON`, `MAX_RUNNING_REQUESTS`, `CUDA_GRAPH_BS`, `ENABLE_RADIX_CACHE`, `SGLANG_OPT_FUSE_MHC_POST_PRE`, `SGLANG_OPT_USE_TILELANG_MHC_PRE`, `SGLANG_OPT_USE_TILELANG_MHC_POST` |
 | `tests/operators` / `tests/e2e` | `DEVICE_ID`, `MODEL`, `SGLANG_NPU_MEGA_HOST_CONTRACT` |
 
 Boolean switches in `sgl-npu-mega` are parsed uniformly via `sgl_npu_mega.integration.env.env_flag` (`1/true/yes/y/on` and `0/false/no/n/off`; empty values count as unset). Integer switches use `env_int`, and enum switches (`SGLANG_NPU_MK_TP_VOTE`) use `env_choice`.

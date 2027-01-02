@@ -14,6 +14,7 @@ import torch.distributed as dist
 from sglang.srt.runtime_context import get_parallel
 
 from sgl_npu_mega.integration.env import env_flag
+from sgl_npu_mega.integration.tensor_bind import AddressChangedError
 
 logger = logging.getLogger(__name__)
 
@@ -28,8 +29,16 @@ class TargetRoute(IntEnum):
     SHORT = 2
 
 
-def check_tp_routing(*, vote_mode: str, pd_decode: bool) -> None:
-    """All ranks must enter or skip the same routing collectives during replay."""
+class ReplayStatus(IntEnum):
+    """MIN gives a broken address contract priority over native fallback."""
+
+    FATAL = -1
+    DECLINE = 0
+    READY = 1
+
+
+def check_tp_routing(*, vote_mode: str, pd_decode: bool) -> tuple[dist.ProcessGroup, int]:
+    """Return the TP control group and size after checking replay routing agreement."""
     group = get_parallel().tp_group.cpu_group
     local = (vote_mode, pd_decode)
     configs = [None] * dist.get_world_size(group)
@@ -38,6 +47,7 @@ def check_tp_routing(*, vote_mode: str, pd_decode: bool) -> None:
         raise RuntimeError(
             f"NPU megakernel TP ranks disagree on (vote_mode, pd_decode): {configs}"
         )
+    return group, len(configs)
 
 
 def _minimum_tp_vote(local):
@@ -54,6 +64,11 @@ def _minimum_tp_vote(local):
     return vote.item()
 
 
+def has_tp_peers():
+    """Check the serving TP topology once distributed state is initialized."""
+    return dist.is_initialized() and get_parallel().tp_size > 1
+
+
 def agree_target_route(local):
     """Return the MIN-voted target route across all TP ranks."""
     return TargetRoute(_minimum_tp_vote(local))
@@ -61,4 +76,24 @@ def agree_target_route(local):
 
 def all_admit(local):
     """Return ``True`` only when every TP rank admits the step."""
-    return bool(_minimum_tp_vote(local))
+    return _minimum_tp_vote(local) > 0
+
+
+def admit_replay(mode, ready, error=None, *, fatal=False):
+    """Resolve local validation before any rank launches a Session collective."""
+    if mode == "replicated":
+        if error is not None:
+            raise error
+        return ready
+    local = ReplayStatus.READY if ready else ReplayStatus.DECLINE
+    if error is not None and (fatal or isinstance(error, AddressChangedError)):
+        local = ReplayStatus.FATAL
+    elif error is not None:
+        logger.warning("Local graph validation declined replay", exc_info=error)
+        local = ReplayStatus.DECLINE
+    status = _minimum_tp_vote(local)
+    if status == ReplayStatus.FATAL:
+        if local == ReplayStatus.FATAL:
+            raise error
+        raise AddressChangedError("Fatal graph input preparation failure on a TP rank, rebuild graph") from error
+    return status == ReplayStatus.READY

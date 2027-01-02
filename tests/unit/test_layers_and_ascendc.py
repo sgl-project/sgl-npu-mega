@@ -47,6 +47,7 @@ class AscendCWrapperTests(unittest.TestCase):
         with (
             patch.object(moe_init_routing, "_within_direct_window", return_value=True),
             patch.object(moe_init_routing, "ASCENDC_OPS", "/fake/ascendc_ops.so"),
+            patch.object(moe_init_routing, "has_kernels", return_value=True),
             patch.object(moe_init_routing, "_vector_blocks", return_value=8),
             patch.dict(sys.modules, {"torch_npu": fake_npu}),
             patch.object(torch.ops.mk_ascendc, "moe_init_routing", Mock(side_effect=RuntimeError("capture failed")), create=True),
@@ -100,6 +101,24 @@ class AscendCWrapperTests(unittest.TestCase):
 
 
 class RegressionTests(unittest.TestCase):
+    def test_binding_mode_alias_and_stepwise_non_mk_backend_guard(self):
+        try:
+            from sgl_npu_mega.integration.binding import Binding
+            from sgl_npu_mega.integration.draft import NpuEagleDraftRuntime
+            from sgl_npu_mega.integration.supported_models import GLM52
+        except Exception as exc:  # pragma: no cover - depends on torch_npu/sglang
+            raise unittest.SkipTest(f"requires runtime deps: {exc}") from exc
+
+        b = Binding("nextn", "stepwise", 7, object(), constraints=GLM52)
+        self.assertEqual(b.mode, "stepwise")
+        worker = NS(
+            draft_runner=NS(forward=lambda *a, **k: None),
+            draft_forward=lambda *a, **k: None,
+        )
+        runtime = NpuEagleDraftRuntime(worker, b)
+        fb = NS(batch_size=1)
+        self.assertFalse(runtime._prepare_stepwise(NS(capture_bs=[1]), object(), fb))
+
     def test_server_geometry_reads_model_config_when_context_length_is_none(self):
         from sgl_npu_mega.integration import policy
 

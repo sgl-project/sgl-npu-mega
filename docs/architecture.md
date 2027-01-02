@@ -23,6 +23,8 @@ three actions:
 1. Registers lazy spec paths via `sglang.kernels.plugin_kernels.npu.spec.register`:
    - `GlmMoeDsaForCausalLM` → `sgl_npu_mega.models.glm52.spec:TARGET`
    - `GlmMoeDsaForCausalLMNextN` → `sgl_npu_mega.models.glm52.spec:NEXTN`
+   - `Glm5NextForConditionalGeneration` → `sgl_npu_mega.models.glm53_flash.glm53_flash_spec:TARGET`
+   - `Glm5NextForConditionalGenerationNextN` → `sgl_npu_mega.models.glm53_flash.glm53_flash_spec:NEXTN`
 2. Installs `integration.profile_follow.install_profile_follow()` so SGLang's `/start_profile` / `/stop_profile` automatically opens BladeRT profiling windows and flushes in-memory graph metadata (`integration.graph_registry`).
 3. Installs `integration.arg_gate.install_arg_gate()` to warn on unsupported server configurations during argument resolution without raising.
 
@@ -30,7 +32,7 @@ At model initialization (`init_attention_backends`), the host calls `spec.prepar
 
 ## 3. Mixed-graph backend (`MegaGraphBackend`)
 
-`MegaGraphBackend` subclasses SGLang's `NPUCudaGraphBackend` and overrides `capture_one`, `replay`, and `cleanup` while inheriting `can_run`.
+`MegaGraphBackend` subclasses SGLang's `NPUCudaGraphBackend` and overrides `capture_one`, `prepare_replay`, `replay`, and `cleanup` while inheriting `can_run`.
 
 ### Capture (`capture_one`)
 
@@ -41,6 +43,8 @@ At model initialization (`init_attention_backends`), the host calls `spec.prepar
    - `_short_sessions`: short-context Target verify or fused Draft sessions (bypassing QLI when visible sequence length fits `index_topk`).
    - `_step_sessions`: single-step Draft sessions when `SGLANG_NPU_FUSE_DRAFT_DECODE=0` (`stepwise` mode).
 4. Optional capture-time warmup (`SGLANG_NPU_MK_SESSION_WARMUP=1`, default) calibrates static queues and replays each session once on temporary borrowed KV slots before publication.
+
+Model bridges may optionally provide capture-preparation, capture-ordering, custom session-recording, replay-staging, and draft-admission hooks on the bridge type; `MegaGraphBackend` falls back to the default path when a hook is absent.
 
 ### Replay and execution seams
 
@@ -56,9 +60,10 @@ In the default `replicated` vote mode (`SGLANG_NPU_MK_TP_VOTE=replicated`), Targ
 
 ## 4. Operators and collectives
 
-- **`operators/native/`** (31 modules): explicit `TiledOperator` contracts keyed by Torch/TorchNPU overloads in `TORCH_CAPTURE`. `aten::cat` is dispatched by tensor-list length and dtype (2-way bf16 only). FP8 `dst_type` maps accept `torch.float8_e4m3fn`, `torch_npu.float8_e4m3fn`, and the legacy ScalarType 24. Unregistered ops stay outside the graph unless an export cache entry exists or `MK_AUTO_COARSE_COLD=1`.
-- **`operators/collectives/`**: captures `_c10d_functional` `all_reduce` (P2P IPC fast path for small/medium BF16 payloads with HCCL AIV fallback), `all_gather_into_tensor` (auto-tiered CCU domains, used by TP `ParallelLinear` LM head), and `wait_tensor`.
-- **`operators/ascendc/`**: capture-only handwritten AscendC kernels (`moe_init_routing` for small direct-route windows, `pack_scatter_dsa_c8_kv` for C8 KV packing), built into `ascendc_ops.so` + `.o` files and bundled in the platform wheel under `sgl_npu_mega/operators/runtime/`.
+- **`operators/native/`**: explicit `TiledOperator` contracts keyed by Torch/TorchNPU overloads in `TORCH_CAPTURE`. `aten::cat` is dispatched by tensor-list length and dtype (2-way bf16 only). FP8 `dst_type` maps accept `torch.float8_e4m3fn`, `torch_npu.float8_e4m3fn`, and the legacy ScalarType 24. Unregistered ops stay outside the graph unless an export cache entry exists or `MK_AUTO_COARSE_COLD=1`.
+- **`operators/collectives/`**: captures `_c10d_functional` `all_reduce` (P2P IPC OneShot/TwoShot fast path for small/medium BF16 payloads and fused post-processing variants with HCCL AIV fallback), `all_gather_into_tensor` (auto-tiered CCU domains, used by TP `ParallelLinear` LM head), and `wait_tensor`.
+- **`operators/ascendc/`**: capture-only handwritten AscendC kernels (built into `ascendc_ops.so` + `.o` files, verified against `enabled_kernels.txt`, and bundled in the platform wheel under `sgl_npu_mega/operators/runtime/`).
+- **`operators/triton/`**: tensor-level Triton metadata refresh kernels compiled on demand; model bridges supply layouts.
 
 ## 5. Data ownership
 
@@ -69,6 +74,6 @@ In the default `replicated` vote mode (`SGLANG_NPU_MK_TP_VOTE=replicated`), Targ
 | Per-step metadata | `ForwardBatch` | Staged into fixed capture buffers (`target_metadata.stage_target` on NPU) and copied/verified via `GraphUnit.update`. |
 | Session outputs | BladeRT `Session` | Copied into preallocated double buffers (`MegaGraphBackend._copy_output`) before returning to SGLang; `SGLANG_ENABLE_OVERLAP_PLAN_STREAM` is rejected at install time. |
 
-## 6. Extending to a second model
+## 6. Adding a model provider
 
-Add a new package under `sgl_npu_mega/models/<arch>/` implementing `spec.py`, `sglang_bridge.py`, and `build.py`, then declare its `ModelProvider` and `ModelConstraints` in `sgl_npu_mega/integration/supported_models.py` without modifying `integration/`.
+Add a new package under `sgl_npu_mega/models/<arch>/` exposing lazy `TARGET` and `NEXTN` specs, a model bridge, and a runtime builder, then declare its `ModelProvider` and `ModelConstraints` in `sgl_npu_mega/integration/supported_models.py` using the optional bridge hooks without hardcoding model branches in `integration/`.

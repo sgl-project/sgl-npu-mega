@@ -185,6 +185,30 @@ def dump_dag_nodes_to_file(
         )
 
 
+def publish_graph_metadata(
+    nodes,
+    *,
+    model_label: str,
+    graph_id: int,
+    tp_rank: int,
+    device_id: int,
+    shape: dict | None = None,
+    dump_rank: int | None = None,
+    filename: str | None = None,
+    dumper=None,
+) -> None:
+    """统一登记已编译图元数据，并按需在 rank 0 落盘 legacy DAG 文件。"""
+    record_graph(nodes, model_label=model_label, graph_id=graph_id, tp_rank=tp_rank, device_id=device_id, shape=shape)
+    if (tp_rank if dump_rank is None else dump_rank) == 0:
+        (dump_dag_nodes_to_file if dumper is None else dumper)(
+            nodes,
+            model_label=model_label,
+            filename=filename or f"dag_nodes_{model_label.lower()}.txt",
+            tp_rank=tp_rank,
+            graph_id=graph_id,
+        )
+
+
 def reset_for_tests() -> None:
     """Clear all recorded graph metadata (test isolation only)."""
     with _lock:
