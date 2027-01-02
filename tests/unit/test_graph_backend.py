@@ -252,6 +252,29 @@ class CaptureBackendTests(unittest.TestCase):
             )
         self.assertEqual((packed[0].tolist(), packed[1:].tolist()), ([3, 5], [[0, 0], [0, 0]]))
 
+    def test_copy_generations_track_equal_and_shared_shape_keys(self):
+        backend = _new_backend()
+        first, equal, other = ShapeKey(size=1), ShapeKey(size=1), ShapeKey(size=2)
+        src = torch.arange(2, dtype=torch.int32)
+        copy = backend._copy_output_for_shape
+        a = copy(first, "shared", src, dtype=torch.int64)
+        b = copy(equal, "shared", src + 1, dtype=torch.int64)
+        with self.assertRaisesRegex(RuntimeError, "output contract changed"):
+            copy(first, "shared", src[:1], dtype=torch.int64)
+        c = copy(other, "shared", src + 2, dtype=torch.int64)
+        self.assertIs(a, c)
+        self.assertIsNot(a, b)
+        self.assertEqual((a.tolist(), b.tolist(), c.dtype), ([2, 3], [1, 2], torch.int64))
+        self.assertEqual(backend._output_copy_shapes, {first: {"shared"}, other: {"shared"}})
+        backend._evict_output_copies(first)
+        self.assertNotIn("shared", backend._output_copies)
+        self.assertIsNot(copy(other, "shared", src, dtype=torch.int64), a)
+        backend._evict_output_copies(other)
+        self.assertFalse(backend._output_copies)
+        copy(None, "shared", src)
+        backend._evict_output_copies(None)
+        self.assertFalse(backend._output_copies)
+
     def test_padded_draft_fallback_output_copies_and_captured_update(self):
         from sgl_npu_mega.models.glm52.model_args import bind_captured_update
 
@@ -463,6 +486,31 @@ class CaptureBackendTests(unittest.TestCase):
                 else:
                     self.assertIsInstance(out, Binding)
                     accept.assert_called_once()
+
+    def test_prepare_replay_invokes_optional_before_host_load_batch_hook(self):
+        # 模型无关可选 hook：定义时按轮次调用，缺省桥接（如 glm52）与 forward_batch=None 自动跳过零回归。
+        backend = _new_backend()
+        runner = backend._decode_runner = NS()
+        fb = NS(batch_size=1)
+        seen = []
+
+        class _BridgeWithHook:
+            skip_host_load_batch = False
+
+            def before_host_load_batch(self, b, r, batch):
+                seen.append((b, r, batch))
+
+        backend.npu_binding = NS(bridge=_BridgeWithHook())
+        self.assertFalse(backend.prepare_replay(fb))
+        self.assertEqual(seen, [(backend, runner, fb)])
+        self.assertFalse(backend.prepare_replay(None))
+        self.assertEqual(len(seen), 1)
+
+        # 未声明 before_host_load_batch 的默认桥接（如 Glm52PackedDecodeBridge）不受影响。
+        backend.npu_binding = NS(bridge=Glm52PackedDecodeBridge(NS(config=NS())))
+        with patch.object(graph.NPUCudaGraphBackend, "prepare_replay", return_value=False, create=True) as super_prep:
+            self.assertFalse(backend.prepare_replay(fb))
+        super_prep.assert_called_once_with(fb)
 
 
 if __name__ == "__main__":

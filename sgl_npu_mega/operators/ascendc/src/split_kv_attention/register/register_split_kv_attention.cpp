@@ -63,7 +63,7 @@ std::vector<TileSize> TileSplitKvPrepare(const OpTilingContext &ctx, SplitKvPrep
 }
 
 struct AttentionLseMergeTiling {
-    uint32_t rows, heads, dim, parts;
+    uint32_t rows, heads, dim, parts, preloadWeights;
 };
 
 SchemaBuilder DefineAttentionLseMerge()
@@ -94,7 +94,11 @@ std::vector<TileSize> TileAttentionLseMerge(const OpTilingContext &ctx, Attentio
         blocks <= 0 || blocks > 64 || blocks > rows * heads) {
         throw std::runtime_error("attention_lse_merge geometry or blocks out of range");
     }
-    data = {uint32_t(rows), uint32_t(heads), uint32_t(headDim), uint32_t(parts)};
+    const auto preload = ctx.attrs.get<int64_t>("preload_weights", 0);
+    if (preload != 0 && (preload != 1 || (parts != 5 && parts != 8))) {
+        throw std::runtime_error("attention_lse_merge invalid preload schedule");
+    }
+    data = {uint32_t(rows), uint32_t(heads), uint32_t(headDim), uint32_t(parts), uint32_t(preload)};
     return {repeatedTile("out", {rows, heads, headDim}, blocks)};
 }
 }  // namespace mk::operators

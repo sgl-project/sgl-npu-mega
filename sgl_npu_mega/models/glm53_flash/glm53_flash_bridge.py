@@ -171,20 +171,14 @@ def validate_target_weights(model, config):
     from .glm53_flash_moe import Glm53FlashLocalMoE
 
     for i, layer in enumerate(layers):
-        _validate_rmsnorm(getattr(layer, "input_layernorm", None), config.hidden_size, f"layer[{i}].input_layernorm")
-        _validate_rmsnorm(
-            getattr(layer, "post_attention_layernorm", None), config.hidden_size, f"layer[{i}].post_attention_layernorm",
-        )
-        Glm53FlashMhc._extract_stage_weights(layer, "attn")
-        Glm53FlashMhc._extract_stage_weights(layer, "ffn")
+        for attr in ("input_layernorm", "post_attention_layernorm"):
+            _validate_rmsnorm(getattr(layer, attr, None), config.hidden_size, f"layer[{i}].{attr}")
+        for st in ("attn", "ffn"):
+            Glm53FlashMhc._extract_stage_weights(layer, st)
         if layer.is_linear_attn != (i in config.linear_layer_ids):
             raise ValueError(f"incompatible attention type at layer {i}")
-        attention = Glm53FlashKDA if layer.is_linear_attn else Glm53FlashMLA
-        attention.validate_weights(layer.self_attn, i)
-        if layer.is_layer_sparse:
-            Glm53FlashLocalMoE.validate_weights(layer.mlp)
-        else:
-            Glm53FlashDenseMLP(layer.mlp, layer_id=i)
+        (Glm53FlashKDA if layer.is_linear_attn else Glm53FlashMLA).validate_weights(layer.self_attn, i)
+        Glm53FlashLocalMoE.validate_weights(layer.mlp) if layer.is_layer_sparse else Glm53FlashDenseMLP(layer.mlp, layer_id=i)
 
 
 class _FlashRuntime:
@@ -207,20 +201,6 @@ class _FlashRuntime:
         from .glm53_flash_model import Glm53FlashMegaModel
 
         self.mega_model = Glm53FlashMegaModel.from_sglang_model(model, decode_mode=self.decode_mode)
-
-
-def rms_dual_blocks(decode_mode, batch_size, tp_size, hidden):
-    """Compute launch block count for the dual RMS+MX quant kernel in Target Verify graphs (BS=1..16, 1..128 rows covering MTP=1..7)."""
-    if (decode_mode or not 1 <= batch_size <= 16 or tp_size != 8 or hidden.ndim != 2
-            or not 1 <= hidden.shape[0] <= 128 or hidden.shape[1] != 4096 or hidden.dtype != torch.bfloat16):
-        return 0
-    rows, cores = hidden.shape[0], 48
-    if hidden.device.type == "npu":
-        from sgl_npu_mega.operators._device import safe_vector_core_count
-
-        cores = safe_vector_core_count(hidden.device, default=48)
-    # For rows>=16 (BS>=4), use one core per row (tilesPerRow=1) to eliminate 4x redundant RMS reductions (1.45x-2.59x faster on 53L).
-    return min(cores, 64, rows if rows >= 16 else rows * 4)
 
 
 def build_runtime(model, *, draft: bool, decode_mode: bool):
@@ -356,30 +336,26 @@ class _FlashBridge:
 
     def binding_layout(self, runtime):
         """Report exact borrowed views without reading tensor contents."""
-        def layout(tensor):
-            return {
-                "data_ptr": tensor.data_ptr(), "shape": list(tensor.shape), "stride": list(tensor.stride()),
-                "dtype": str(tensor.dtype), "device": str(tensor.device), "storage_offset": tensor.storage_offset(),
-            }
-
-        host = {name: layout(tensor) for name, tensor in self.model.named_parameters()}
+        layout = lambda t: {
+            "data_ptr": t.data_ptr(), "shape": list(t.shape), "stride": list(t.stride()),
+            "dtype": str(t.dtype), "device": str(t.device), "storage_offset": t.storage_offset(),
+        }
         mk = {"embed_tokens.weight": layout(runtime.embedding.weight)}
-        shared = {}
         if runtime.role == "target":
             weights = runtime.mega_model.borrowed_tensors
             layers = self.model.model.config.full_attention_layer_ids
-            for layer, buffers in zip(layers, validate_target_pool(self.pool, layers), strict=True):
-                names = ("kv", "index", "tail_key", "tail_score", "index_scale", "hadamard")
-                shared[str(layer)] = dict(zip(names[:len(buffers)], map(layout, buffers), strict=True))
+            names = ("kv", "index", "tail_key", "tail_score", "index_scale", "hadamard")
+            shared = {str(l): dict(zip(names, map(layout, bufs))) for l, bufs in zip(layers, validate_target_pool(self.pool, layers), strict=True)}
         elif isinstance(self, Glm53FlashNextNBridge):
             weights = self.projection.borrowed
             layer = self.model.model.decoder.self_attn.layer_id
-            shared[str(layer)] = {"kv": layout(validate_kv(self.pool, layer))}
+            shared = {str(layer): {"kv": layout(validate_kv(self.pool, layer))}}
         else:
             raise ValueError("Draft binding audit requires a NextN bridge")
-        mk.update({f"borrowed.{index}": layout(tensor) for index, tensor in enumerate(weights)})
+        mk.update({f"borrowed.{i}": layout(t) for i, t in enumerate(weights)})
         return {
-            "role": runtime.role, "admitted": True, "host": host, "blockrt": mk, "shared_kv": shared,
+            "role": runtime.role, "admitted": True, "host": {n: layout(t) for n, t in self.model.named_parameters()},
+            "blockrt": mk, "shared_kv": shared,
             "cann_status": self.cann_status if self.cann_status is not None else standard_cann_status(),
         }
 
@@ -457,28 +433,19 @@ class Glm53FlashTargetBridge(_FlashBridge):
         return (total is None or (type(total) is int and total == sum(live_lengths))) and (upper is None or (type(upper) is int and 0 <= upper < 2048))
 
     def prepare_capture(self, backend, shape_key, batch, *, mode, route, runner=None):
-        return _target_graph().prepare_target_capture(
-            self, backend, shape_key, batch, mode=mode, route=route, runner=runner,
-        )
+        return _target_graph().prepare_target_capture(self, backend, shape_key, batch, mode=mode, route=route, runner=runner)
 
-    def capture_session(
-        self, backend, shape_key, batch, *, mode, variant, post_warmup_hook=None,
-        runner=None, generic=None, short_shapes=(), borrow_kv=None, synchronize=None,
-    ):
-        return _target_graph().capture_target_session(
-            self, backend, shape_key, batch, mode=mode, variant=variant,
-            post_warmup_hook=post_warmup_hook, runner=runner, generic=generic,
-            short_shapes=short_shapes, borrow_kv=borrow_kv, synchronize=synchronize,
-        )
+    def capture_session(self, backend, shape_key, batch, **kwargs):
+        return _target_graph().capture_target_session(self, backend, shape_key, batch, **kwargs)
 
-    def prepare_replay(self, backend, shape_key, batch, *, runner=None, generic=None, short=None):
-        return _target_graph().prepare_target_replay(
-            self, backend, shape_key, batch, runner=runner, generic=generic, short=short,
-        )
+    def before_host_load_batch(self, backend, runner, forward_batch):
+        _target_graph().before_target_host_load_batch(self, backend, runner, forward_batch)
+
+    def prepare_replay(self, backend, shape_key, batch, **kwargs):
+        return _target_graph().prepare_target_replay(self, backend, shape_key, batch, **kwargs)
 
     def on_cleanup(self, backend):
-        del backend
-        _target_graph().cleanup_target_caches(self)
+        _target_graph().cleanup_target_caches(self, backend=backend)
 
     @contextmanager
     def stage_capture_batch(self, batch, *, mode, steps, borrow_kv):
@@ -490,7 +457,7 @@ class Glm53FlashTargetBridge(_FlashBridge):
             yield prepared
 
     def make_capture_recorder(self, runtime, batch, *, mode, variant, steps):
-        return partial(runtime.mega_model.forward, batch, use_vocab_shard=batch.use_vocab_shard)
+        return partial(runtime.mega_model.forward, batch)
 
     def replay(self, unit, batch, *, mode, variant, steps, shape_key, copy_output):
         return _target_graph().replay_target(unit, shape_key, copy_output)
@@ -501,7 +468,6 @@ class DraftCapture:
     runner: object
     batch: object
     suffix_device: object = None
-    tuning_enabled: bool = False
     p2p_top1: object = None
 
 
@@ -559,29 +525,22 @@ class Glm53FlashNextNBridge(_FlashBridge):
         return _mtp_runtime().supports_draft_metadata_deferral(runner.backend.npu_binding, runner, shape_key, batch, suffix)
 
     def prepare_fused(self, runner, shape_key, batch, suffix, *, materialize=None):
-        return _mtp_runtime().prepare_draft_fused(runner.backend.npu_binding, runner, shape_key, batch, suffix, materialize=materialize)
-
-    def prepare_capture(self, backend, shape_key, batch, *, mode, route, runner=None):
-        return _mtp_runtime().prepare_draft_capture(
-            self, backend, shape_key, batch, mode=mode, route=route, runner=runner,
+        return _mtp_runtime().prepare_draft_fused(
+            runner.backend.npu_binding, runner, shape_key, batch, suffix, materialize=materialize,
         )
 
-    def capture_session(
-        self, backend, shape_key, batch, *, mode, variant, post_warmup_hook=None,
-        runner=None, generic=None, short_shapes=(), borrow_kv=None, synchronize=None,
-    ):
+    def prepare_capture(self, backend, shape_key, batch, **kwargs):
+        return _mtp_runtime().prepare_draft_capture(self, backend, shape_key, batch, **kwargs)
+
+    def capture_session(self, backend, shape_key, batch, *, generic=None, short_shapes=(), **kwargs):
         del generic, short_shapes
-        return _mtp_runtime().capture_draft_session(
-            self, backend, shape_key, batch, mode=mode, variant=variant,
-            post_warmup_hook=post_warmup_hook, runner=runner, borrow_kv=borrow_kv, synchronize=synchronize,
-        )
+        return _mtp_runtime().capture_draft_session(self, backend, shape_key, batch, **kwargs)
 
     def prepare_replay(self, backend, shape_key, batch, *, runner=None, generic=None, short=None):
         del generic, short
         return _mtp_runtime().prepare_draft_replay(self, backend, shape_key, batch, runner=runner)
 
-    @staticmethod
-    def on_cleanup(backend):
+    def on_cleanup(self, backend):
         _mtp_runtime().cleanup_draft_caches(backend)
 
     @staticmethod
@@ -596,11 +555,11 @@ class Glm53FlashNextNBridge(_FlashBridge):
         if mode == "draft_decode_step":
             return partial(
                 rt.Glm53FlashDraftStepSession.capture_native_carried,
-                worker, batch.batch, self.projection, runner=batch.runner, tuning_enabled=batch.tuning_enabled,
+                worker, batch.batch, self.projection, runner=batch.runner,
             )
         return partial(
             rt.Glm53FlashDraftSuffixSession.capture_native_carried,
-            worker, batch.batch, self.projection, runner=batch.runner, tuning_enabled=batch.tuning_enabled,
+            worker, batch.batch, self.projection, runner=batch.runner,
             p2p_top1=batch.p2p_top1,
         )
 
@@ -608,9 +567,7 @@ class Glm53FlashNextNBridge(_FlashBridge):
         del variant
         rt = _mtp_runtime()
         if mode == "draft_decode_step":
-            return rt.replay_draft_step(
-                unit, batch, copy_output=copy_output, shape_key=shape_key,
-            )
+            return rt.replay_draft_step(unit, batch, copy_output=copy_output, shape_key=shape_key)
         return rt.replay_draft(unit, batch, steps=steps)
 
 

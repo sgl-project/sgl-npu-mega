@@ -1,9 +1,11 @@
 #include "pk_kernel.h"
-#include "../../../common/mx_quant.h"
+#include "../../../common/mhc_reduce.h"
 
 namespace MhcSinkhorn {
 using namespace AscendC;
 using namespace MxQuant;
+using mk::operators::mhc_reduce::ReducePartials;
+using mk::operators::mhc_reduce::ReducePreOnlyRuntime;
 
 struct SinkhornArgs {
     float normEps;
@@ -11,7 +13,6 @@ struct SinkhornArgs {
     float rmsEps;
     uint32_t rows;
     uint32_t projBlocks;
-    uint32_t dualMx;
     uint32_t partWidth;
 };
 
@@ -21,60 +22,6 @@ struct PostSinkhornArgs {
     uint32_t rows;
     uint32_t projBlocks;
 };
-
-// Tree-reduce projBlocks (16/32/64) partials (stride=8 or 32) into part[0..stride-1].
-__simd_callee__ inline void ReducePartials(__ubuf__ float *part, uint32_t projBlocks, uint32_t stride = 32u)
-{
-    auto all = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
-    for (uint32_t step = projBlocks >> 1; step >= 1; step >>= 1) {
-        const uint32_t elems = step * stride;
-        if (elems >= 64u) {
-            for (uint32_t off = 0; off < elems; off += 64u) {
-                F a, b;
-                Reg::LoadAlign(a, part + off);
-                Reg::LoadAlign(b, part + elems + off);
-                Reg::Add(a, a, b, all);
-                Reg::StoreAlign(part + off, a, all);
-            }
-        } else {
-            uint32_t c = elems;
-            auto m = Reg::UpdateMask<float>(c);
-            F a, b;
-            Reg::LoadAlign(a, part);
-            Reg::LoadAlign(b, part + elems);
-            Reg::Add(a, a, b, m);
-            Reg::StoreAlign(part, a, m);
-        }
-        Reg::LocalMemBar<Reg::MemType::VEC_STORE, Reg::MemType::VEC_LOAD>();
-    }
-}
-
-// Minimal hot-path reduction: compute only h_pre[0..3] = sigmoid(proj[0..3] * alpha[0] + bias[0..3]) + hcEps;
-// supports compact Pre4 partials (partWidth=8, sqSum@4) or full partials (partWidth=32, sqSum@24).
-__simd_vf__ inline void ReducePreOnly(__ubuf__ float *part, __ubuf__ float *bias, __ubuf__ float *preOut,
-                                      uint32_t projBlocks, uint32_t partWidth, float a0, float normEps, float hcEps)
-{
-    ReducePartials(part, projBlocks, partWidth);
-    uint32_t c4 = 4u;
-    auto m4 = Reg::UpdateMask<float>(c4);
-    auto all = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
-
-    F var, inv, proj, bVec, sig, one;
-    Reg::Duplicate(one, 1.0f);
-    Reg::LoadAlign<float, Reg::LoadDist::DIST_BRC_B32>(var, part + (partWidth == 8u ? 4u : 24u));
-    InverseRms<16384>(inv, var, normEps, all);
-    Reg::LoadAlign(proj, part);
-    Reg::LoadAlign(bVec, bias);
-    Reg::Mul(proj, proj, inv, m4);
-    Reg::Muls(proj, proj, a0, m4);
-    Reg::Add(proj, proj, bVec, m4);
-    Reg::Muls(sig, proj, -1.0f, m4);
-    Reg::Exp(sig, sig, m4);
-    Reg::Adds(sig, sig, 1.0f, m4);
-    Reg::Div(sig, one, sig, m4);
-    Reg::Adds(sig, sig, hcEps, m4);
-    Reg::StoreAlign(preOut, sig, m4);
-}
 
 // Side-path reduction: compute logits[4..23] and sig[4..7] for h_post and 20-iter Sinkhorn.
 __simd_vf__ inline void ReducePostAndRes(__ubuf__ float *part, __ubuf__ float *alphaVec, __ubuf__ float *bias,
@@ -194,8 +141,7 @@ __simd_vf__ inline void MixStreamsFromUb(__ubuf__ BF *x, __ubuf__ float *prePtr,
     }
 }
 
-// Hot-path main kernel: h_pre + MixStreams + RMSNorm (+ Single/Dual MX) only, without blocking on Sinkhorn20.
-template<bool DualMx>
+// Hot-path main kernel: h_pre + MixStreams + optional RMSNorm(4096), without blocking on Sinkhorn20.
 __aicore__ inline void RunPre(__gm__ const uint64_t *ios, __gm__ const uint8_t *args, uint16_t lane, uint16_t lanes)
 {
     if (!args || lanes == 0 || lane >= lanes) {
@@ -207,7 +153,6 @@ __aicore__ inline void RunPre(__gm__ const uint64_t *ios, __gm__ const uint8_t *
     const float rmsEps = tiling->rmsEps;
     const uint32_t rows = tiling->rows;
     const uint32_t projBlocks = tiling->projBlocks;
-    const bool writeRouted = DualMx && (tiling->dualMx != 0);
     const uint32_t partWidth = tiling->partWidth;
     if (rows == 0 || rows > 128 || (projBlocks != 16 && projBlocks != 32 && projBlocks != 64) ||
         (partWidth != 8u && partWidth != 32u) || lane >= rows) {
@@ -221,23 +166,14 @@ __aicore__ inline void RunPre(__gm__ const uint64_t *ios, __gm__ const uint8_t *
 
     GlobalTensor<BF> xGm, gammaGm, outGm;
     GlobalTensor<float> partialsGm, alphaGm, biasGm;
-    GlobalTensor<uint8_t> sharedGm, sharedScaleGm, routedGm, routedScaleGm;
     xGm.SetGlobalBuffer(reinterpret_cast<__gm__ BF *>(ios[0]));
     partialsGm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(ios[1]));
     alphaGm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(ios[2]));
     biasGm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(ios[3]));
     gammaGm.SetGlobalBuffer(reinterpret_cast<__gm__ BF *>(ios[4]));
     outGm.SetGlobalBuffer(reinterpret_cast<__gm__ BF *>(ios[5]));
-    if constexpr (DualMx) {
-        sharedGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(ios[6]));
-        sharedScaleGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(ios[7]));
-        routedGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(ios[8]));
-        routedScaleGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(ios[9]));
-    }
 
     LocalTensor<float> alphaUb(TPosition::VECCALC, 0, 8);
-    // Placed after both branch workspaces to cover full-register loads.
-    LocalTensor<float> biasUb(TPosition::VECCALC, 75136, 64);
     LocalTensor<float> preUb(TPosition::VECCALC, 64, 8);
     LocalTensor<BF> gammaUb(TPosition::VECCALC, 128, 4096);
     LocalTensor<float> partUb(TPosition::VECCALC, 8320, 64 * 32);
@@ -245,9 +181,10 @@ __aicore__ inline void RunPre(__gm__ const uint64_t *ios, __gm__ const uint8_t *
     LocalTensor<BF> hinUb(TPosition::VECCALC, 49280, 4096);
     LocalTensor<BF> normUb(TPosition::VECCALC, 57472, 4096);
     LocalTensor<float> workF(TPosition::VECCALC, 65664, 64);
+    LocalTensor<float> biasUb(TPosition::VECCALC, 65920, 64);
 
     const DataCopyPadExtParams<float> padF{false, 0, 0, 0};
-    const bool needGamma = DualMx || (rmsEps > 0.0f);
+    const bool needGamma = (rmsEps > 0.0f);
     DataCopyPad(alphaUb, alphaGm, DataCopyExtParams{1, 12, 0, 0, 0}, padF);
     SetFlag<HardEvent::MTE2_S>(EVENT_ID1);
     DataCopyPad(biasUb, biasGm, DataCopyExtParams{1, 16, 0, 0, 0}, padF);
@@ -258,9 +195,6 @@ __aicore__ inline void RunPre(__gm__ const uint64_t *ios, __gm__ const uint8_t *
     }
     WaitFlag<HardEvent::MTE2_S>(EVENT_ID1);
     const float a0 = alphaUb.GetValue(0);
-
-    const int64_t prevOverflow = DualMx ? EnableMxSaturation() : 0;
-    const DataCopyExtParams scaleRecords{16, 8, 0, 0, 0};
 
     auto *biasPtr = reinterpret_cast<__ubuf__ float *>(biasUb.GetPhyAddr());
     auto *prePtr = reinterpret_cast<__ubuf__ float *>(preUb.GetPhyAddr());
@@ -285,58 +219,24 @@ __aicore__ inline void RunPre(__gm__ const uint64_t *ios, __gm__ const uint8_t *
         }
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID2);
 
-        ReducePreOnly(partPtr, biasPtr, prePtr, projBlocks, partWidth, a0, normEps, hcEps);
+        ReducePreOnlyRuntime(partPtr, biasPtr, prePtr, projBlocks, partWidth, a0, normEps, hcEps);
         PipeBarrier<PIPE_V>();
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
         MixStreamsFromUb(xPtr, prePtr, hinPtr);
 
-        if constexpr (DualMx) {
-            LocalTensor<uint8_t> q0Ub(TPosition::VECCALC, 65920, 4096);
-            LocalTensor<uint8_t> q1Ub(TPosition::VECCALC, 70016, 4096);
-            LocalTensor<uint8_t> s0Ub(TPosition::VECCALC, 74112, 512);
-            LocalTensor<uint8_t> s1Ub(TPosition::VECCALC, 74624, 512);
+        if (needGamma) {
             if (row == begin) {
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID3);
             }
             PipeBarrier<PIPE_V>();
             Normalize<4096>(hinPtr, gammaPtr, workPtr, normPtr, 0, 64, rmsEps);
-            PipeBarrier<PIPE_V>();
-            if (writeRouted) {
-                Dual(normPtr, reinterpret_cast<__ubuf__ uint8_t *>(q0Ub.GetPhyAddr()),
-                     reinterpret_cast<__ubuf__ uint8_t *>(s0Ub.GetPhyAddr()),
-                     reinterpret_cast<__ubuf__ uint8_t *>(q1Ub.GetPhyAddr()),
-                     reinterpret_cast<__ubuf__ uint8_t *>(s1Ub.GetPhyAddr()), 16);
-            } else {
-                Single(normPtr, reinterpret_cast<__ubuf__ uint8_t *>(q0Ub.GetPhyAddr()),
-                       reinterpret_cast<__ubuf__ uint8_t *>(s0Ub.GetPhyAddr()), 16);
-            }
-            SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
-            WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-            DataCopy(outGm[row * 4096u], normUb, 4096u);
-            DataCopy(sharedGm[row * 4096u], q0Ub, 4096u);
-            DataCopyPad(sharedScaleGm[row * 128u], s0Ub, scaleRecords);
-            if (writeRouted) {
-                DataCopy(routedGm[row * 4096u], q1Ub, 4096u);
-                DataCopyPad(routedScaleGm[row * 128u], s1Ub, scaleRecords);
-            }
-        } else {
-            if (rmsEps > 0.0f) {
-                if (row == begin) {
-                    WaitFlag<HardEvent::MTE2_V>(EVENT_ID3);
-                }
-                PipeBarrier<PIPE_V>();
-                Normalize<4096>(hinPtr, gammaPtr, workPtr, normPtr, 0, 64, rmsEps);
-            }
-            SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
-            WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-            DataCopy(outGm[row * 4096u], rmsEps > 0.0f ? normUb : hinUb, 4096u);
         }
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        DataCopy(outGm[row * 4096u], needGamma ? normUb : hinUb, 4096u);
     }
 
     PipeBarrier<PIPE_ALL>();
-    if constexpr (DualMx) {
-        RestoreMxOverflow(prevOverflow);
-    }
 }
 
 // Standalone side-path kernel: reads neither x nor gamma (UB < 10 KiB), hidden in parallel with layer Attention / MoE.
@@ -443,23 +343,12 @@ __aicore__ inline void RunPost(__gm__ const uint64_t *ios, __gm__ const uint8_t 
 extern "C" __attribute__((noinline)) __aicore__ void mhc_sinkhorn_rms_norm_impl_v2(
     __gm__ const uint64_t *ios, __gm__ const uint8_t *args, uint16_t lane, uint16_t lanes)
 {
-    MhcSinkhorn::RunPre<false>(ios, args, lane, lanes);
+    MhcSinkhorn::RunPre(ios, args, lane, lanes);
 }
 
 extern "C" __global__ __aicore__ void mhc_sinkhorn_rms_norm()
 {
     mhc_sinkhorn_rms_norm_impl_v2(nullptr, nullptr, 0, 0);
-}
-#elif MK_MHC_MODE == 1
-extern "C" __attribute__((noinline)) __aicore__ void mhc_sinkhorn_dual_mx_impl_v2(
-    __gm__ const uint64_t *ios, __gm__ const uint8_t *args, uint16_t lane, uint16_t lanes)
-{
-    MhcSinkhorn::RunPre<true>(ios, args, lane, lanes);
-}
-
-extern "C" __global__ __aicore__ void mhc_sinkhorn_dual_mx()
-{
-    mhc_sinkhorn_dual_mx_impl_v2(nullptr, nullptr, 0, 0);
 }
 #elif MK_MHC_MODE == 2
 extern "C" __attribute__((noinline)) __aicore__ void mhc_post_sinkhorn_impl_v2(
@@ -473,5 +362,5 @@ extern "C" __global__ __aicore__ void mhc_post_sinkhorn()
     mhc_post_sinkhorn_impl_v2(nullptr, nullptr, 0, 0);
 }
 #else
-#error "MK_MHC_MODE must be 0, 1, or 2"
+#error "MK_MHC_MODE must be 0 or 2"
 #endif

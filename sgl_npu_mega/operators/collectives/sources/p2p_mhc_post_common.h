@@ -38,6 +38,22 @@ __simd_callee__ inline void Save64(__ubuf__ BF *dst, F &x, MaskReg &mask)
     StoreAlign<BF, StoreDist::DIST_PACK_B32>(dst, packed, mask);
 }
 
+// 严格按 rank 0..world-1 顺序做 BF16 舍入规约，与 Eager HCCL 逐比特 0-ULP 对齐。
+__simd_callee__ inline void ReducePeersSeq64(
+    F &sum, __ubuf__ BF *src, uint16_t world, uint32_t chunk, uint32_t off, MaskReg &mask)
+{
+    F next;
+    RegTensor<BF> packed;
+    LoadAlign<BF, LoadDist::DIST_UNPACK_B16>(packed, src + off);
+    for (uint16_t r = 1U; r < world; ++r) {
+        Cast<float, BF, WIDEN>(sum, packed, mask);
+        Load64(next, src + r * chunk + off, mask);
+        Add(sum, sum, next, mask);
+        Cast<BF, float, RNE>(packed, sum, mask);
+    }
+    Cast<float, BF, WIDEN>(sum, packed, mask);
+}
+
 #ifdef MK_FUSE_MHC_POST
 #define MK_MHC_COEFF_PARAMS                                                                       \
     float p0, float p1, float p2, float p3,                                                       \
@@ -81,6 +97,84 @@ __simd_callee__ inline void MhcPostStep64(
     Save64(y + 2U * TileStride + off, c, mask);
     Save64(y + 3U * TileStride + off, d, mask);
 }
+
+#ifdef MK_FUSE_MOE_FINALIZE
+// 在寄存器中以 FP32 顺序执行 shared + sum_{k=0..7}(Muls(routed[dst_k], w_k)) 并舍入回 BF16，
+// 采用分步 Muls+Add（非融合 Axpy/FMA），严格匹配 CANN npu_moe_finalize_routing (drop_pad_mode=2) 的逐比特 0-ULP 舍入语义；
+// 主循环按 2x64 元素双路展开以隐藏向量流水线 RAW 延迟（逐元素算术顺序完全不变）。
+#define MK_MOE_STEP2(K, W)                                                                       \
+    Load64(r0, routed + (K) * TileStride + off0, mask);                                          \
+    Load64(r1, routed + (K) * TileStride + off1, mask);                                          \
+    Muls(r0, r0, (W), mask);                                                                     \
+    Muls(r1, r1, (W), mask);                                                                     \
+    Add(acc0, acc0, r0, mask);                                                                   \
+    Add(acc1, acc1, r1, mask)
+
+template <uint32_t TileStride>
+__simd_vf__ inline void MoeFinalize64AllValid(
+    __ubuf__ BF *dst, __ubuf__ BF *routed, uint16_t groups,
+    float w0, float w1, float w2, float w3,
+    float w4, float w5, float w6, float w7)
+{
+    MaskReg mask = CreateMask<float, MaskPattern::ALL>();
+    uint16_t g = 0;
+    for (; g + 1U < groups; g += 2U) {
+        const uint32_t off0 = g * 64U;
+        const uint32_t off1 = off0 + 64U;
+        F acc0, acc1, r0, r1;
+        Load64(acc0, dst + off0, mask);
+        Load64(acc1, dst + off1, mask);
+        MK_MOE_STEP2(0U, w0);
+        MK_MOE_STEP2(1U, w1);
+        MK_MOE_STEP2(2U, w2);
+        MK_MOE_STEP2(3U, w3);
+        MK_MOE_STEP2(4U, w4);
+        MK_MOE_STEP2(5U, w5);
+        MK_MOE_STEP2(6U, w6);
+        MK_MOE_STEP2(7U, w7);
+        Save64(dst + off0, acc0, mask);
+        Save64(dst + off1, acc1, mask);
+    }
+    if (g < groups) {
+        const uint32_t off = g * 64U;
+        const float ws[8] = {w0, w1, w2, w3, w4, w5, w6, w7};
+        F acc, r;
+        Load64(acc, dst + off, mask);
+#pragma unroll
+        for (uint32_t k = 0; k < 8U; ++k) {
+            Load64(r, routed + k * TileStride + off, mask);
+            Muls(r, r, ws[k], mask);
+            Add(acc, acc, r, mask);
+        }
+        Save64(dst + off, acc, mask);
+    }
+}
+#undef MK_MOE_STEP2
+
+template <uint32_t TileStride>
+__simd_vf__ inline void MoeFinalize64Masked(
+    __ubuf__ BF *dst, __ubuf__ BF *routed, uint16_t groups, uint8_t validMask,
+    float w0, float w1, float w2, float w3,
+    float w4, float w5, float w6, float w7)
+{
+    MaskReg mask = CreateMask<float, MaskPattern::ALL>();
+    const float ws[8] = {w0, w1, w2, w3, w4, w5, w6, w7};
+    for (uint16_t g = 0; g < groups; ++g) {
+        const uint32_t off = g * 64U;
+        F acc, r;
+        Load64(acc, dst + off, mask);
+#pragma unroll
+        for (uint32_t k = 0; k < 8U; ++k) {
+            if (validMask & (1U << k)) {
+                Load64(r, routed + k * TileStride + off, mask);
+                Muls(r, r, ws[k], mask);
+                Add(acc, acc, r, mask);
+            }
+        }
+        Save64(dst + off, acc, mask);
+    }
+}
+#endif
 #endif
 }  // namespace p2p_reg
 
@@ -127,11 +221,22 @@ static __aicore__ inline void PollPeerFlags(
         AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EventId);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EventId);
         bool ready = true;
-        for (uint32_t r = 0; r < world; ++r) {
-            if (r == my_rank) continue;
-            if (poll_ub.GetValue(r * 8) < epoch) {
-                ready = false;
-                break;
+#ifdef MK_MHC_ROW_ALIGN
+        if (world == kP2pMaxWorld) {
+            uint32_t done = 1U << my_rank;
+#pragma unroll
+            for (uint32_t r = 0; r < kP2pMaxWorld; ++r) {
+                done |= static_cast<uint32_t>(poll_ub.GetValue(r * 8U) >= epoch) << r;
+            }
+            ready = (done == 255U);
+        } else
+#endif
+        {
+            for (uint32_t r = 0; r < world; ++r) {
+                if (r != my_rank && poll_ub.GetValue(r * 8) < epoch) {
+                    ready = false;
+                    break;
+                }
             }
         }
         AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EventId);
@@ -309,6 +414,248 @@ static __aicore__ inline void RunMhcPostEpilogue(
         StoreMhcSegment<TileElems>(y_ptr, row, col, seg, tile_bf16_lt, off < chunk);
     }
 }
+
+template <AscendC::HardEvent Event, int BaseId = 0>
+static __aicore__ inline void SetSlotFlag(uint32_t slot)
+{
+    if (slot == 0U) {
+        AscendC::SetFlag<Event>(BaseId);
+    } else {
+        AscendC::SetFlag<Event>(BaseId + 1);
+    }
+}
+
+template <AscendC::HardEvent Event, int BaseId = 0>
+static __aicore__ inline void WaitSlotFlag(uint32_t slot)
+{
+    if (slot == 0U) {
+        AscendC::WaitFlag<Event>(BaseId);
+    } else {
+        AscendC::WaitFlag<Event>(BaseId + 1);
+    }
+}
+
+#ifdef MK_FUSE_MOE_FINALIZE
+static constexpr uint32_t kMoeTopK = 8;
+static constexpr uint32_t kMoeFinalizeTileElems = 512;
+static constexpr uint32_t kMoeFinalizeChunkTileElems = 1024;
+
+// 融合 MoE Finalize 所需的 UB 元数据（inverse/weights）与分块路由缓存（Slots=1 单缓冲，Slots=2 双缓冲）
+template <uint32_t TileElems, uint32_t Slots = 1>
+struct MoeFinalizeUb {
+    AscendC::TBuf<AscendC::TPosition::VECCALC> inv_buf, weight_buf, routed_buf;
+    AscendC::LocalTensor<int32_t> inv;
+    AscendC::LocalTensor<float> weight;
+    AscendC::LocalTensor<bfloat16_t> routed;
+
+    __aicore__ inline void Init(AscendC::TPipe &pipe)
+    {
+        pipe.InitBuffer(inv_buf, kMhcMaxRowsPerCore * kMoeTopK * sizeof(int32_t));
+        pipe.InitBuffer(weight_buf, kMhcMaxRowsPerCore * kMoeTopK * sizeof(float));
+        pipe.InitBuffer(routed_buf, Slots * kMoeTopK * TileElems * sizeof(bfloat16_t));
+        inv = inv_buf.Get<int32_t>();
+        weight = weight_buf.Get<float>();
+        routed = routed_buf.Get<bfloat16_t>();
+    }
+};
+
+// 每行 topk=8 个 int32 / float 恰好占 32 字节，n_rows 行连续搬运天然满足 32B 对齐
+static __aicore__ inline void LoadMoeFinalizeMetaMte2(
+    const __gm__ int32_t *inv_ptr, const __gm__ float *weight_ptr,
+    uint32_t row_start, uint32_t n_rows,
+    AscendC::LocalTensor<int32_t> inv_ub, AscendC::LocalTensor<float> weight_ub)
+{
+    AscendC::GlobalTensor<int32_t> inv_gm;
+    AscendC::GlobalTensor<float> weight_gm;
+    inv_gm.SetGlobalBuffer(const_cast<__gm__ int32_t *>(inv_ptr + row_start * kMoeTopK), n_rows * kMoeTopK);
+    weight_gm.SetGlobalBuffer(const_cast<__gm__ float *>(weight_ptr + row_start * kMoeTopK), n_rows * kMoeTopK);
+    AscendC::DataCopy(inv_ub, inv_gm, n_rows * kMoeTopK);
+    AscendC::DataCopy(weight_ub, weight_gm, n_rows * kMoeTopK);
+}
+
+// 解包各行 8 路路由目标行号与权重，并对越界索引打掩码保护（禁止越界 GM 访存）
+static __aicore__ inline void UnpackMoeFinalizeMeta(
+    uint32_t n_rows, uint32_t routes,
+    AscendC::LocalTensor<int32_t> inv_ub, AscendC::LocalTensor<float> weight_ub,
+    uint32_t dst_rows[kMhcMaxRowsPerCore][kMoeTopK],
+    float moe_w[kMhcMaxRowsPerCore][kMoeTopK],
+    uint8_t valid_mask[kMhcMaxRowsPerCore])
+{
+    for (uint32_t ri = 0; ri < n_rows; ++ri) {
+        uint8_t mask = 0U;
+        for (uint32_t k = 0; k < kMoeTopK; ++k) {
+            const int32_t raw_dst = inv_ub.GetValue(ri * kMoeTopK + k);
+            const uint32_t dst = static_cast<uint32_t>(raw_dst);
+            dst_rows[ri][k] = dst;
+            moe_w[ri][k] = weight_ub.GetValue(ri * kMoeTopK + k);
+            if (dst < routes) {
+                mask |= static_cast<uint8_t>(1U << k);
+            }
+        }
+        valid_mask[ri] = mask;
+    }
+}
+
+template <uint32_t TileElems>
+static __aicore__ inline void LoadMoeRoutedTileMte2(
+    const __gm__ bfloat16_t *routed_ptr,
+    const uint32_t dst_row[kMoeTopK], uint8_t valid_mask,
+    uint32_t col, uint32_t seg,
+    AscendC::LocalTensor<bfloat16_t> routed_tile_ub)
+{
+    for (uint32_t k = 0; k < kMoeTopK; ++k) {
+        if (valid_mask & (1U << k)) {
+            AscendC::GlobalTensor<bfloat16_t> r_gm;
+            r_gm.SetGlobalBuffer(
+                const_cast<__gm__ bfloat16_t *>(
+                    routed_ptr + static_cast<uint64_t>(dst_row[k]) * kMhcHidden + col),
+                seg);
+            AscendC::DataCopy(routed_tile_ub[k * TileElems], r_gm, seg);
+        }
+    }
+}
+
+template <uint32_t TileElems>
+static __aicore__ inline void RunMoeFinalizeReg(
+    __ubuf__ bfloat16_t *dst, __ubuf__ bfloat16_t *routed,
+    uint16_t groups, uint8_t valid_mask, const float w[kMoeTopK])
+{
+    if (valid_mask == 0xFFU) {
+        p2p_reg::MoeFinalize64AllValid<TileElems>(
+            dst, routed, groups, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+    } else {
+        p2p_reg::MoeFinalize64Masked<TileElems>(
+            dst, routed, groups, valid_mask, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+    }
+}
+
+template <uint32_t TileElems>
+static __aicore__ inline void RunMoeFinalizeFallback(
+    AscendC::LocalTensor<bfloat16_t> dst_seg,
+    AscendC::LocalTensor<bfloat16_t> routed_tile,
+    AscendC::LocalTensor<float> acc_f32,
+    AscendC::LocalTensor<float> tmp_f32,
+    uint32_t seg, uint8_t valid_mask, const float w[kMoeTopK])
+{
+    AscendC::Cast(acc_f32, dst_seg, AscendC::RoundMode::CAST_NONE, seg);
+    AscendC::PipeBarrier<PIPE_V>();
+    for (uint32_t k = 0; k < kMoeTopK; ++k) {
+        if (valid_mask & (1U << k)) {
+            AscendC::Cast(tmp_f32, routed_tile[k * TileElems], AscendC::RoundMode::CAST_NONE, seg);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Muls(tmp_f32, tmp_f32, w[k], seg);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Add(acc_f32, acc_f32, tmp_f32, seg);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+    }
+    AscendC::Cast(dst_seg, acc_f32, AscendC::RoundMode::CAST_RINT, seg);
+}
+
+template <uint32_t TileElems>
+static __aicore__ inline void CalcMoeFinalizeTile(
+    uint32_t elem_off, uint32_t chunk, uint32_t pos,
+    uint32_t &row, uint32_t &col, uint32_t &seg)
+{
+    const uint32_t g_pos = elem_off + pos;
+    row = g_pos / kMhcHidden;
+    col = g_pos - row * kMhcHidden;
+    seg = chunk - pos;
+    const uint32_t row_rem = kMhcHidden - col;
+    if (seg > row_rem) seg = row_rem;
+    if (seg > TileElems) seg = TileElems;
+}
+
+template <uint32_t TileElems>
+static __aicore__ inline void LoadMoeFinalizeTileMte2(
+    const __gm__ bfloat16_t *routed_ptr, const __gm__ bfloat16_t *shared_ptr,
+    uint32_t elem_off, uint32_t pos, uint32_t row, uint32_t col, uint32_t seg, uint32_t row_start,
+    const uint32_t dst_rows[kMhcMaxRowsPerCore][kMoeTopK], const uint8_t valid_mask[kMhcMaxRowsPerCore],
+    AscendC::LocalTensor<bfloat16_t> dst_lt, AscendC::LocalTensor<bfloat16_t> routed_slot_ub, uint32_t slot)
+{
+    AscendC::GlobalTensor<bfloat16_t> sh_gm;
+    sh_gm.SetGlobalBuffer(const_cast<__gm__ bfloat16_t *>(shared_ptr + elem_off + pos), seg);
+    AscendC::DataCopy(dst_lt[pos], sh_gm, seg);
+    LoadMoeRoutedTileMte2<TileElems>(
+        routed_ptr, dst_rows[row - row_start], valid_mask[row - row_start], col, seg, routed_slot_ub);
+    SetSlotFlag<AscendC::HardEvent::MTE2_V>(slot);
+}
+
+// 通用分块双缓冲 MoE Finalize（支持跨行切片、安全边界截断与 MTE2/PIPE_V 流水重叠）。
+// 按块交错发射 shared 与 8 路 routed 的 MTE2 加载，使首块尽早启动 PIPE_V 并用双缓冲隐藏后续 MTE2 访存。
+template <uint32_t TileElems>
+static __aicore__ inline void RunMoeFinalizeChunk(
+    const __gm__ bfloat16_t *routed_ptr,
+    const __gm__ bfloat16_t *shared_ptr,
+    uint32_t elem_off, uint32_t chunk, uint32_t row_start,
+    const uint32_t dst_rows[kMhcMaxRowsPerCore][kMoeTopK],
+    const float moe_w[kMhcMaxRowsPerCore][kMoeTopK],
+    const uint8_t valid_mask[kMhcMaxRowsPerCore],
+    AscendC::LocalTensor<bfloat16_t> dst_lt,
+    AscendC::LocalTensor<bfloat16_t> routed_ub,
+    AscendC::LocalTensor<float> acc_f32_lt,
+    AscendC::LocalTensor<float> tmp_f32_lt)
+{
+    constexpr uint32_t kSlotElems = kMoeTopK * TileElems;
+
+    uint32_t off = 0U, cur_row = 0U, cur_col = 0U, cur_seg = 0U;
+    CalcMoeFinalizeTile<TileElems>(elem_off, chunk, 0U, cur_row, cur_col, cur_seg);
+    LoadMoeFinalizeTileMte2<TileElems>(
+        routed_ptr, shared_ptr, elem_off, 0U, cur_row, cur_col, cur_seg, row_start,
+        dst_rows, valid_mask, dst_lt, routed_ub[0], 0U);
+
+    bool v_done[2] = {false, false};
+    uint32_t iter = 0U;
+    while (off < chunk) {
+        const uint32_t s = iter & 1U;
+        const uint32_t next_off = off + cur_seg;
+        uint32_t nxt_row = 0U, nxt_col = 0U, nxt_seg = 0U;
+        if (next_off < chunk) {
+            const uint32_t ns = (iter + 1U) & 1U;
+            CalcMoeFinalizeTile<TileElems>(elem_off, chunk, next_off, nxt_row, nxt_col, nxt_seg);
+            if (v_done[ns]) {
+                WaitSlotFlag<AscendC::HardEvent::V_MTE2>(ns);
+                v_done[ns] = false;
+            }
+            LoadMoeFinalizeTileMte2<TileElems>(
+                routed_ptr, shared_ptr, elem_off, next_off, nxt_row, nxt_col, nxt_seg, row_start,
+                dst_rows, valid_mask, dst_lt, routed_ub[ns * kSlotElems], ns);
+        }
+
+        WaitSlotFlag<AscendC::HardEvent::MTE2_V>(s);
+
+        const uint32_t ri = cur_row - row_start;
+        AscendC::LocalTensor<bfloat16_t> tile_ub = routed_ub[s * kSlotElems];
+        const bool dst_aligned = ((reinterpret_cast<uintptr_t>(dst_lt[off].GetPhyAddr()) & 127U) == 0U);
+        if ((cur_seg & 63U) == 0U && (off & 63U) == 0U && dst_aligned) {
+            RunMoeFinalizeReg<TileElems>(
+                (__ubuf__ bfloat16_t *)dst_lt[off].GetPhyAddr(),
+                (__ubuf__ bfloat16_t *)tile_ub.GetPhyAddr(),
+                static_cast<uint16_t>(cur_seg / 64U), valid_mask[ri], moe_w[ri]);
+        } else {
+            RunMoeFinalizeFallback<TileElems>(
+                dst_lt[off], tile_ub, acc_f32_lt, tmp_f32_lt,
+                cur_seg, valid_mask[ri], moe_w[ri]);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+
+        if (next_off < chunk) {
+            SetSlotFlag<AscendC::HardEvent::V_MTE2>(s);
+            v_done[s] = true;
+        }
+        off = next_off;
+        cur_row = nxt_row;
+        cur_col = nxt_col;
+        cur_seg = nxt_seg;
+        ++iter;
+    }
+    AscendC::PipeBarrier<PIPE_V>();
+    // 排空尾部可能残留的 V_MTE2 事件，保证后续通信阶段事件队列干净
+    for (uint32_t s = 0U; s < 2U; ++s) {
+        if (v_done[s]) WaitSlotFlag<AscendC::HardEvent::V_MTE2>(s);
+    }
+}
+#endif
 #endif
 
 #endif  // MK_P2P_MHC_POST_COMMON_H

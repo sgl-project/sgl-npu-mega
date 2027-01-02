@@ -1,0 +1,464 @@
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+ * BladeRT is licensed under Mulan PSL v2.
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ *          http://license.coscl.org.cn/MulanPSL2
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+ * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+ * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
+ */
+
+// Single-node TP8 P2P OneShot AllReduce 融合尾核（面向 1..8 行 Draft 路径，64-AIV 固定 lane）：
+//   - 未定义 MK_FUSE_DRAFT_MOE：AllReduce + Residual Add (-> updated_res) + RMSNorm + Dual MXFP8 (alg0 & alg1)
+//   - 定义 MK_FUSE_DRAFT_MOE  ：Draft MoE Finalize(BF16-scale顺序, *scale, +shared) + AllReduce + Add + RMSNorm + Single MXFP8 (alg0)
+// 复用共享 6 MiB 对称缓冲区的既有乒乓槽、跨卡 flag/epoch 区与空闲本地尾区（零额外 HBM 分配），
+// 所有非活跃核同步推进本核 epoch 计数器以严格维持 64-lane 跨算子 epoch 契约。
+
+#include "p2p_mhc_sinkhorn_tail.h"
+
+using p2p_chan::kSlotStrideBytes;
+using p2p_chan::kRowAlignBaseBytes;
+using p2p_chan::kFlagBaseOffset;
+using p2p_chan::kEpochBaseOffset;
+using p2p_chan::kAddF32Off;
+
+static constexpr uint32_t kHidden = 4096U;
+static constexpr uint32_t kChunk = 512U;
+static constexpr uint32_t kCoresPerRow = 8U;
+static constexpr uint32_t kTopK = 8U;
+
+#ifdef MK_FUSE_DRAFT_MOE
+#define MK_DRAFT_ENTRY mk_p2p_allreduce_moe_add_rms_smx_bfloat16
+#define MK_DRAFT_IMPL  mk_p2p_allreduce_moe_add_rms_smx_bfloat16_impl
+#else
+#define MK_DRAFT_ENTRY mk_p2p_allreduce_add_rms_dmx_bfloat16
+#define MK_DRAFT_IMPL  mk_p2p_allreduce_add_rms_dmx_bfloat16_impl
+#endif
+
+namespace draft_p2p {
+using namespace AscendC;
+using namespace AscendC::MicroAPI;
+using BF = bfloat16_t;
+using F = RegTensor<float>;
+using p2p_reg::Load64;
+using p2p_reg::Save64;
+using p2p_reg::WIDEN;
+using p2p_reg::RNE;
+
+#ifdef MK_FUSE_DRAFT_MOE
+// 将 8 个 FP32 路由权重按硬件 RNE 舍入到 BF16 再拓宽为 FP32，严格匹配 cast_tensor(weights, bfloat16)。
+__simd_vf__ inline void RoundWeightsToBf16InPlace(__ubuf__ float *wUb)
+{
+    uint32_t c8 = 8U;
+    MaskReg m8 = UpdateMask<float>(c8);
+    F wf;
+    RegTensor<BF> wb;
+    LoadAlign(wf, wUb);
+    Cast<BF, float, RNE>(wb, wf, m8);
+    Cast<float, BF, WIDEN>(wf, wb, m8);
+    StoreAlign(wUb, wf, m8);
+}
+
+// 精确复刻 Draft _finalize_routed_experts 逐比特舍入链：
+//   routed_bf = BF16(sum_{k=0..7}(routed[dst_k] * BF16(w_k)))
+//   scaled_bf = BF16(routed_bf * routed_scale)
+//   out_bf    = BF16(scaled_bf + shared)
+__simd_vf__ inline void DraftMoeFinalize512(
+    __ubuf__ BF *dstAndShared, __ubuf__ BF *routed, uint8_t validMask,
+    float w0, float w1, float w2, float w3,
+    float w4, float w5, float w6, float w7, float routedScale)
+{
+    MaskReg mask = CreateMask<float, MaskPattern::ALL>();
+    const float ws[8] = {w0, w1, w2, w3, w4, w5, w6, w7};
+    for (uint16_t g = 0U; g < 8U; ++g) {
+        const uint32_t off = g * 64U;
+        F acc, r, sh;
+        RegTensor<BF> tmp;
+        Duplicate(acc, 0.0f);
+#pragma unroll
+        for (uint32_t k = 0U; k < 8U; ++k) {
+            if (validMask & (1U << k)) {
+                Load64(r, routed + k * kChunk + off, mask);
+                Muls(r, r, ws[k], mask);
+                Add(acc, acc, r, mask);
+            }
+        }
+        // 1. npu_moe_finalize_routing 输出 BF16
+        Cast<BF, float, RNE>(tmp, acc, mask);
+        Cast<float, BF, WIDEN>(acc, tmp, mask);
+        // 2. routed_out * routed_scale 输出 BF16
+        Muls(acc, acc, routedScale, mask);
+        Cast<BF, float, RNE>(tmp, acc, mask);
+        Cast<float, BF, WIDEN>(acc, tmp, mask);
+        // 3. + shared 输出 BF16
+        Load64(sh, dstAndShared + off, mask);
+        Add(acc, acc, sh, mask);
+        Save64(dstAndShared + off, acc, mask);
+    }
+}
+#endif
+
+// 8-rank 严格按 r=0..7 顺序做 BF16 AllReduce，并紧接做 FP32 残差加（同时输出 FP32 供 RMS 与可选 BF16 updated_res）。
+template <bool EmitUpdatedBf16>
+__simd_vf__ inline void ReduceAndAdd512(
+    __ubuf__ BF *inPeers, __ubuf__ BF *resUb, __ubuf__ float *updF32Ub, __ubuf__ BF *updBfUb)
+{
+    MaskReg mask = CreateMask<float, MaskPattern::ALL>();
+    for (uint16_t g = 0U; g < 8U; ++g) {
+        const uint32_t off = g * 64U;
+        F sum, res;
+        p2p_reg::ReducePeersSeq64(sum, inPeers, kP2pMaxWorld, kChunk, off, mask);
+        Load64(res, resUb + off, mask);
+        Add(sum, res, sum, mask);
+        StoreAlign(updF32Ub + off, sum, mask);
+        if constexpr (EmitUpdatedBf16) {
+            Save64(updBfUb + off, sum, mask);
+        }
+    }
+}
+
+// 整行 4096 维 FP32 -> RMSNorm -> BF16（2048 成对折半平方和 + 复用 p2p_tail::RmsNormFromPartial4096）。
+__simd_vf__ inline void RmsNormF32ToBf4096(
+    __ubuf__ float *xF32, __ubuf__ BF *gamma, __ubuf__ float *partial,
+    __ubuf__ BF *normDst, float rmsEps)
+{
+    MaskReg all = CreateMask<float, MaskPattern::ALL>();
+    MaskReg first = CreateMask<float, MaskPattern::VL1>();
+    for (uint16_t i = 0U; i < 32U; ++i) {
+        const uint32_t o0 = i * 64U;
+        const uint32_t o1 = 2048U + o0;
+        F x0, x1, sum;
+        LoadAlign(x0, xF32 + o0);
+        LoadAlign(x1, xF32 + o1);
+        Mul(x0, x0, x0, all);
+        Mul(x1, x1, x1, all);
+        Add(x0, x0, x1, all);
+        ReduceSum(sum, x0, all);
+        DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(partial + i, sum, first);
+    }
+    p2p_tail::RmsNormFromPartial4096<float>(xF32, gamma, partial, normDst, rmsEps);
+}
+
+}  // namespace draft_p2p
+
+extern "C" __attribute__((noinline)) __aicore__ void MK_DRAFT_IMPL(
+    __gm__ const uint64_t *args)
+{
+    __gm__ const uint64_t *meta = reinterpret_cast<__gm__ const uint64_t *>(args[0]);
+#ifdef MK_FUSE_DRAFT_MOE
+    __gm__ const bfloat16_t *routed_ptr = reinterpret_cast<__gm__ const bfloat16_t *>(args[1]);
+    __gm__ const bfloat16_t *shared_ptr = reinterpret_cast<__gm__ const bfloat16_t *>(args[2]);
+    __gm__ const float *weights_ptr = reinterpret_cast<__gm__ const float *>(args[3]);
+    __gm__ const int32_t *inv_ptr = reinterpret_cast<__gm__ const int32_t *>(args[4]);
+    __gm__ const bfloat16_t *res_ptr = reinterpret_cast<__gm__ const bfloat16_t *>(args[5]);
+    __gm__ const bfloat16_t *gamma_ptr = reinterpret_cast<__gm__ const bfloat16_t *>(args[6]);
+    __gm__ bfloat16_t *norm_ptr = reinterpret_cast<__gm__ bfloat16_t *>(args[7]);
+    __gm__ uint8_t *q0_ptr = reinterpret_cast<__gm__ uint8_t *>(args[8]);
+    __gm__ uint8_t *s0_ptr = reinterpret_cast<__gm__ uint8_t *>(args[9]);
+#else
+    __gm__ const bfloat16_t *src_ptr = reinterpret_cast<__gm__ const bfloat16_t *>(args[1]);
+    __gm__ const bfloat16_t *res_ptr = reinterpret_cast<__gm__ const bfloat16_t *>(args[2]);
+    __gm__ const bfloat16_t *gamma_ptr = reinterpret_cast<__gm__ const bfloat16_t *>(args[3]);
+    __gm__ bfloat16_t *upd_res_ptr = reinterpret_cast<__gm__ bfloat16_t *>(args[4]);
+    __gm__ bfloat16_t *norm_ptr = reinterpret_cast<__gm__ bfloat16_t *>(args[5]);
+    __gm__ uint8_t *q0_ptr = reinterpret_cast<__gm__ uint8_t *>(args[6]);
+    __gm__ uint8_t *s0_ptr = reinterpret_cast<__gm__ uint8_t *>(args[7]);
+    __gm__ uint8_t *q1_ptr = reinterpret_cast<__gm__ uint8_t *>(args[8]);
+    __gm__ uint8_t *s1_ptr = reinterpret_cast<__gm__ uint8_t *>(args[9]);
+#endif
+
+    const uint32_t bid = AscendC::GetBlockIdx();
+    const uint32_t my_rank = static_cast<uint32_t>(meta[8]);
+    const uint32_t numel = static_cast<uint32_t>(meta[9]);
+    const uint32_t blocks = static_cast<uint32_t>(meta[10]);
+    const uint32_t world = static_cast<uint32_t>(meta[11]);
+    if (blocks != 64U || world != kP2pMaxWorld || bid >= 64U || numel == 0U || (numel % kHidden) != 0U) {
+        return;
+    }
+    const uint32_t rows = numel / kHidden;
+    if (rows < 1U || rows > 16U) {
+        return;
+    }
+    if (rows <= 8U && bid >= rows * kCoresPerRow) {
+        p2p_chan::AdvanceInactiveEpoch(meta[my_rank], bid);
+        return;
+    }
+
+    const uint32_t local_row = bid >> 3;
+    const uint32_t lane = bid & 7U;
+    const uint32_t col = lane * kChunk;
+    const uint32_t local_elem_off = local_row * kHidden + col;
+    const bool is_leader = (lane == 0U);
+
+    const float rms_eps = p2p_chan::BitsToFloat(static_cast<uint32_t>(meta[12] & 0xFFFFFFFFULL));
+#ifdef MK_FUSE_DRAFT_MOE
+    const float routed_scale = p2p_chan::BitsToFloat(static_cast<uint32_t>(meta[12] >> 32));
+#endif
+
+    uint64_t peer_base[kP2pMaxWorld];
+    p2p_chan::LoadPeerBases(meta, kP2pMaxWorld, peer_base);
+
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> flag_buf, poll_buf, in_buf, res_buf, upd_f32_buf;
+    pipe.InitBuffer(flag_buf, 64U);
+    pipe.InitBuffer(poll_buf, kP2pMaxWorld * 64U);
+    pipe.InitBuffer(in_buf, kP2pMaxWorld * kChunk * sizeof(bfloat16_t));
+    pipe.InitBuffer(res_buf, kChunk * sizeof(bfloat16_t));
+    pipe.InitBuffer(upd_f32_buf, kChunk * sizeof(float));
+    AscendC::LocalTensor<uint64_t> flag_ub = flag_buf.Get<uint64_t>();
+    AscendC::LocalTensor<uint64_t> poll_ub = poll_buf.Get<uint64_t>();
+    AscendC::LocalTensor<bfloat16_t> in_lt = in_buf.Get<bfloat16_t>();
+    AscendC::LocalTensor<bfloat16_t> res_ub = res_buf.Get<bfloat16_t>();
+    AscendC::LocalTensor<float> upd_f32_ub = upd_f32_buf.Get<float>();
+
+#ifndef MK_FUSE_DRAFT_MOE
+    AscendC::TBuf<AscendC::TPosition::VECCALC> upd_bf_buf;
+    pipe.InitBuffer(upd_bf_buf, kChunk * sizeof(bfloat16_t));
+    AscendC::LocalTensor<bfloat16_t> upd_bf_ub = upd_bf_buf.Get<bfloat16_t>();
+#else
+    AscendC::TBuf<AscendC::TPosition::VECCALC> moe_inv_buf, moe_w_buf, moe_routed_buf;
+    pipe.InitBuffer(moe_inv_buf, 128U);
+    // RoundWeightsToBf16InPlace 通过 256B 向量 LoadAlign/StoreAlign 访问，必须分配满 256B 防止越界读写相邻缓冲。
+    pipe.InitBuffer(moe_w_buf, 256U);
+    pipe.InitBuffer(moe_routed_buf, kTopK * kChunk * sizeof(bfloat16_t));
+    AscendC::LocalTensor<int32_t> moe_inv = moe_inv_buf.Get<int32_t>();
+    AscendC::LocalTensor<float> moe_w = moe_w_buf.Get<float>();
+    AscendC::LocalTensor<bfloat16_t> moe_routed = moe_routed_buf.Get<bfloat16_t>();
+#endif
+
+    // Leader 尾融合缓冲（总 UB <= 62 KiB，远低于 248 KiB 上限）
+    AscendC::TBuf<AscendC::TPosition::VECCALC> row_poll_buf, gamma_buf, full_f32_buf, norm_buf, work_buf, q0_buf, s0_buf;
+    pipe.InitBuffer(row_poll_buf, kCoresPerRow * 64U);
+    pipe.InitBuffer(gamma_buf, kHidden * sizeof(bfloat16_t));
+    pipe.InitBuffer(full_f32_buf, kHidden * sizeof(float));
+    pipe.InitBuffer(norm_buf, kHidden * sizeof(bfloat16_t));
+    pipe.InitBuffer(work_buf, 64U * sizeof(float));
+    pipe.InitBuffer(q0_buf, kHidden);
+    pipe.InitBuffer(s0_buf, 512U);
+    AscendC::LocalTensor<uint64_t> row_poll_ub = row_poll_buf.Get<uint64_t>();
+    AscendC::LocalTensor<bfloat16_t> gamma_ub = gamma_buf.Get<bfloat16_t>();
+    AscendC::LocalTensor<float> full_f32_ub = full_f32_buf.Get<float>();
+    AscendC::LocalTensor<bfloat16_t> norm_ub = norm_buf.Get<bfloat16_t>();
+    AscendC::LocalTensor<float> work_ub = work_buf.Get<float>();
+    AscendC::LocalTensor<uint8_t> q0_ub = q0_buf.Get<uint8_t>();
+    AscendC::LocalTensor<uint8_t> s0_ub = s0_buf.Get<uint8_t>();
+#ifndef MK_FUSE_DRAFT_MOE
+    AscendC::TBuf<AscendC::TPosition::VECCALC> q1_buf, s1_buf;
+    pipe.InitBuffer(q1_buf, kHidden);
+    pipe.InitBuffer(s1_buf, 512U);
+    AscendC::LocalTensor<uint8_t> q1_ub = q1_buf.Get<uint8_t>();
+    AscendC::LocalTensor<uint8_t> s1_ub = s1_buf.Get<uint8_t>();
+#endif
+
+    // 1. 按 8 行/批循环复用 6 MiB OneShot 乒乓双槽（rows<=8 单轮零回归；rows=9..16 两轮无额外 HBM）
+    AscendC::GlobalTensor<uint64_t> epoch_gm;
+    epoch_gm.SetGlobalBuffer(
+        reinterpret_cast<__gm__ uint64_t *>(peer_base[my_rank] + kEpochBaseOffset + bid * 64ULL), 8);
+    uint64_t epoch = 0ULL;
+    const uint32_t total_routes = rows * kTopK;
+
+    for (uint32_t r_base = 0U; r_base < rows; r_base += 8U) {
+        const uint32_t c_rows = (rows - r_base < 8U) ? (rows - r_base) : 8U;
+        const uint32_t c_numel = c_rows * kHidden;
+        const uint32_t c_workers = c_rows * kCoresPerRow;
+        const uint32_t global_row = r_base + local_row;
+        const uint32_t global_elem_off = global_row * kHidden + col;
+
+        if (r_base > 0U) {
+            AscendC::PipeBarrier<PIPE_ALL>();
+            epoch += 1ULL;
+            flag_ub.SetValue(0, epoch);
+            if (bid >= c_workers) {
+                AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(0);
+                AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(0);
+                AscendC::DataCopy(epoch_gm, flag_ub, 4U);
+                AscendC::PipeBarrier<PIPE_ALL>();
+                continue;
+            }
+        }
+#ifdef MK_FUSE_DRAFT_MOE
+        {
+            AscendC::GlobalTensor<int32_t> inv_gm;
+            inv_gm.SetGlobalBuffer(const_cast<__gm__ int32_t *>(inv_ptr + global_row * kTopK), kTopK);
+            AscendC::DataCopy(moe_inv, inv_gm, 8U);
+            AscendC::GlobalTensor<float> w_gm;
+            w_gm.SetGlobalBuffer(const_cast<__gm__ float *>(weights_ptr + global_row * kTopK), kTopK);
+            AscendC::DataCopy(moe_w, w_gm, 8U);
+        }
+        if (r_base == 0U) {
+            AscendC::DataCopy(flag_ub, epoch_gm, 4);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(0);
+        {
+            AscendC::GlobalTensor<bfloat16_t> shared_gm;
+            shared_gm.SetGlobalBuffer(const_cast<__gm__ bfloat16_t *>(shared_ptr + global_elem_off), kChunk);
+            AscendC::DataCopy(in_lt[my_rank * kChunk], shared_gm, kChunk);
+        }
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(0);
+        if (r_base == 0U) {
+            epoch = flag_ub.GetValue(0) + 1ULL;
+            flag_ub.SetValue(0, epoch);
+        }
+        const uint32_t slot = static_cast<uint32_t>(epoch & 1ULL);
+
+        // 将 8 个权重按硬件 RNE 舍入至 BF16 精度（与原版 Cast(weights, BF16) 逐比特一致）
+        draft_p2p::RoundWeightsToBf16InPlace((__ubuf__ float *)moe_w.GetPhyAddr());
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(0);
+
+        uint8_t valid_mask = 0U;
+#pragma unroll
+        for (uint32_t k = 0U; k < kTopK; ++k) {
+            const uint32_t dst = static_cast<uint32_t>(moe_inv.GetValue(k));
+            if (dst < total_routes) {
+                valid_mask |= static_cast<uint8_t>(1U << k);
+                AscendC::GlobalTensor<bfloat16_t> rsrc;
+                rsrc.SetGlobalBuffer(const_cast<__gm__ bfloat16_t *>(
+                    routed_ptr + static_cast<uint64_t>(dst) * kHidden + col), kChunk);
+                AscendC::DataCopy(moe_routed[k * kChunk], rsrc, kChunk);
+            }
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(0);
+        float mw[kTopK];
+#pragma unroll
+        for (uint32_t k = 0U; k < kTopK; ++k) {
+            mw[k] = moe_w.GetValue(k);
+        }
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(0);
+        draft_p2p::DraftMoeFinalize512(
+            (__ubuf__ bfloat16_t *)in_lt[my_rank * kChunk].GetPhyAddr(),
+            (__ubuf__ bfloat16_t *)moe_routed.GetPhyAddr(),
+            valid_mask, mw[0], mw[1], mw[2], mw[3], mw[4], mw[5], mw[6], mw[7], routed_scale);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(0);
+#else
+        {
+            AscendC::GlobalTensor<bfloat16_t> src_gm;
+            src_gm.SetGlobalBuffer(const_cast<__gm__ bfloat16_t *>(src_ptr + global_elem_off), kChunk);
+            AscendC::DataCopy(in_lt[my_rank * kChunk], src_gm, kChunk);
+        }
+        if (r_base == 0U) {
+            AscendC::DataCopy(flag_ub, epoch_gm, 4);
+            epoch = CommitEpoch(flag_ub);
+        }
+        const uint32_t slot = static_cast<uint32_t>(epoch & 1ULL);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(0);
+#endif
+
+        // 2. Direct-Push 本卡 1 KiB 分块至其余 7 卡本地 HBM 对称槽，发送隔离 flag 并更新本核 epoch；
+        //    同时利用 P2P RTT 窗口预取 residual 与首轮 gamma
+        const uint64_t rank_stride_bytes = static_cast<uint64_t>(c_numel) * sizeof(bfloat16_t);
+        const uint64_t slot_row_base = slot * kSlotStrideBytes + kRowAlignBaseBytes;
+        const uint64_t my_push_off =
+            slot_row_base + static_cast<uint64_t>(my_rank) * rank_stride_bytes +
+            static_cast<uint64_t>(local_elem_off) * sizeof(bfloat16_t);
+        const uint64_t flag_row_off = kFlagBaseOffset + ((slot * 64ULL + bid) * kP2pMaxWorld * 64ULL);
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(0);
+        p2p_chan::PushRowAlignAndSignal(
+            peer_base, kP2pMaxWorld, my_rank, my_push_off, flag_row_off,
+            in_lt[my_rank * kChunk], kChunk, flag_ub, epoch_gm);
+
+        {
+            AscendC::GlobalTensor<bfloat16_t> res_gm;
+            res_gm.SetGlobalBuffer(const_cast<__gm__ bfloat16_t *>(res_ptr + global_elem_off), kChunk);
+            AscendC::DataCopy(res_ub, res_gm, kChunk);
+        }
+        if (is_leader && r_base == 0U) {
+            AscendC::GlobalTensor<bfloat16_t> gamma_gm;
+            gamma_gm.SetGlobalBuffer(const_cast<__gm__ bfloat16_t *>(gamma_ptr), kHidden);
+            AscendC::DataCopy(gamma_ub, gamma_gm, kHidden);
+        }
+
+        // 4. 轮询 7 个 peer flag 到齐（全 8 rank 到达）
+        PollPeerFlags<1>(peer_base[my_rank] + flag_row_off, kP2pMaxWorld, my_rank, epoch, poll_ub);
+
+        // 5. 本地 HBM 读回 7 份 peer 数据
+        p2p_chan::ReadAllOtherLocalPeers(
+            peer_base[my_rank], slot_row_base, rank_stride_bytes, local_elem_off, c_numel, kChunk, my_rank, kP2pMaxWorld, in_lt);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(0);
+
+        // 6. 顺序 BF16 AllReduce + FP32 Residual Add
+#ifdef MK_FUSE_DRAFT_MOE
+        draft_p2p::ReduceAndAdd512<false>(
+            (__ubuf__ bfloat16_t *)in_lt.GetPhyAddr(),
+            (__ubuf__ bfloat16_t *)res_ub.GetPhyAddr(),
+            (__ubuf__ float *)upd_f32_ub.GetPhyAddr(),
+            nullptr);
+#else
+        draft_p2p::ReduceAndAdd512<true>(
+            (__ubuf__ bfloat16_t *)in_lt.GetPhyAddr(),
+            (__ubuf__ bfloat16_t *)res_ub.GetPhyAddr(),
+            (__ubuf__ float *)upd_f32_ub.GetPhyAddr(),
+            (__ubuf__ bfloat16_t *)upd_bf_ub.GetPhyAddr());
+#endif
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(1);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(1);
+
+        const uint64_t local_base = peer_base[my_rank];
+        const uint64_t row_f32_addr =
+            local_base + kAddF32Off + (static_cast<uint64_t>(slot) * 8ULL + local_row) * (kHidden * sizeof(float));
+        {
+            AscendC::GlobalTensor<float> f32_wr_gm;
+            f32_wr_gm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(row_f32_addr) + col, kChunk);
+            AscendC::DataCopy(f32_wr_gm, upd_f32_ub, kChunk);
+        }
+#ifndef MK_FUSE_DRAFT_MOE
+        {
+            AscendC::GlobalTensor<bfloat16_t> upd_wr_gm;
+            upd_wr_gm.SetGlobalBuffer(upd_res_ptr + global_elem_off, kChunk);
+            AscendC::DataCopy(upd_wr_gm, upd_bf_ub, kChunk);
+        }
+#endif
+        AscendC::PipeBarrier<PIPE_MTE3>();
+        dsb(DSB_ALL);
+
+        // 7. 本行 8 核无环多对一同步至 lane==0 Leader
+        if (!p2p_chan::SyncRowCoresToLeader<2>(
+                local_base, slot, local_row, lane, kCoresPerRow, epoch, flag_ub, row_poll_ub)) {
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
+            continue;
+        }
+
+        // 8. Leader 整行回读 L2 热 FP32 残差和 -> RMSNorm -> [Single/Dual MXFP8]
+        {
+            AscendC::GlobalTensor<float> f32_rd_gm;
+            f32_rd_gm.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(row_f32_addr), kHidden);
+            AscendC::DataCopy(full_f32_ub, f32_rd_gm, kHidden);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(1);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(1);
+
+        draft_p2p::RmsNormF32ToBf4096(
+            (__ubuf__ float *)full_f32_ub.GetPhyAddr(),
+            (__ubuf__ bfloat16_t *)gamma_ub.GetPhyAddr(),
+            (__ubuf__ float *)work_ub.GetPhyAddr(),
+            (__ubuf__ bfloat16_t *)norm_ub.GetPhyAddr(),
+            rms_eps);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(2);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(2);
+        {
+            AscendC::GlobalTensor<bfloat16_t> norm_gm;
+            norm_gm.SetGlobalBuffer(norm_ptr + global_row * kHidden, kHidden);
+            AscendC::DataCopy(norm_gm, norm_ub, kHidden);
+        }
+
+#ifdef MK_FUSE_DRAFT_MOE
+        p2p_tail::QuantizeAndStoreMx4096<false, 3>(
+            norm_ub, q0_ub, s0_ub, q0_ptr, s0_ptr,
+            q0_ub, s0_ub, nullptr, nullptr, global_row);
+#else
+        p2p_tail::QuantizeAndStoreMx4096<true, 3>(
+            norm_ub, q0_ub, s0_ub, q0_ptr, s0_ptr,
+            q1_ub, s1_ub, q1_ptr, s1_ptr, global_row);
+#endif
+    }
+}
+
+MK_DEFINE_AIV_ENTRY(MK_DRAFT_ENTRY, MK_DRAFT_IMPL);

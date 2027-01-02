@@ -36,6 +36,28 @@ def _load():
 ASCENDC_OPS = _load()
 
 
+def make_tensor_layout_guard(tensors):
+    """构建模型无关的 C++ 批量张量布局守卫；载荷未加载或含不支持张量时返回 None 以便透明回退。"""
+    guard_cls = getattr(ASCENDC_OPS, "TensorLayoutGuard", None)
+    if guard_cls is None:
+        return None
+    try:
+        return guard_cls(tensors)
+    except (ValueError, RuntimeError):
+        return None
+
+
+def make_tensor_attr_guard(entries):
+    """构建模型无关的 C++ 批量对象属性张量布局守卫；不可用或含不支持张量时返回 None。"""
+    guard_cls = getattr(ASCENDC_OPS, "TensorAttrGuard", None)
+    if guard_cls is None:
+        return None
+    try:
+        return guard_cls(entries)
+    except (ValueError, RuntimeError):
+        return None
+
+
 _WARNED_MISSING: set[tuple[str, ...]] = set()
 
 
@@ -61,3 +83,16 @@ def has_kernels_or_warn(*names, message: str | None = None) -> bool:
         else:
             logger.warning("[sgl_npu_mega] %s payload missing, falling back", ", ".join(key))
     return False
+
+
+try:
+    from bladert.graph.ops import AscendCOp as _BaseAscendCOp
+except Exception:  # pragma: no cover - bladert optional in lightweight unit tests
+    _BaseAscendCOp = object
+
+
+class CaptureOnlyAscendCOp(_BaseAscendCOp):
+    """捕获专用 AscendC 算子基类，统一拒绝 eager 执行。"""
+
+    def eager(self, *args, **kwargs):
+        raise NotImplementedError(f"{getattr(self, 'kernel', type(self).__name__)} is capture-only")

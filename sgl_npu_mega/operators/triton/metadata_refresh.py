@@ -69,11 +69,15 @@ def _load_triton_kernels():
     tl = _tl
 
     @triton.jit
+    def _floor_div(a, d):
+        return tl.where(a >= 0, a, a - d + 1) // d
+
+    @triton.jit
     def _kda_refresh_body(
         working_ptr, scratch_ptr, query_ptr,
         out_valid_ptr, out_invalid_ptr, out_conv_ptr, out_lengths_ptr,
         out_bounds_ptr, out_source_ptr, out_dest_ptr, out_indices_ptr,
-        batch_size: tl.constexpr, width: tl.constexpr, working_slots, scratch_slots, has_query: tl.constexpr,
+        batch_size: tl.constexpr, width: tl.constexpr, working_slots, scratch_slots, live_bs, has_query: tl.constexpr,
     ):
         q0_ok = tl.where(tl.load(query_ptr).to(tl.int64) == 0, 1, 0) if has_query else tl.full([], 1, tl.int32)
         active_end = tl.full([], 0, tl.int32)
@@ -82,7 +86,9 @@ def _load_triton_kernels():
         cand_lim = tl.minimum(batch_size, scratch_slots)
 
         for r in tl.static_range(batch_size):
-            w, s = tl.load(working_ptr + r).to(tl.int64), tl.load(scratch_ptr + r).to(tl.int64)
+            w_raw = tl.load(working_ptr + r).to(tl.int64)
+            w = tl.where(r < live_bs, w_raw, -1)
+            s = tl.load(scratch_ptr + r).to(tl.int64)
             ok = (w >= 0) & (w < working_slots) & (s >= 0) & (s < scratch_slots)
             if has_query:
                 qa, qb = tl.load(query_ptr + r).to(tl.int64), tl.load(query_ptr + r + 1).to(tl.int64)
@@ -91,7 +97,8 @@ def _load_triton_kernels():
             if r > 0:
                 for p in tl.static_range(r):
                     p_ok = ((valid_mask >> p) & 1) != 0
-                    pw, ps = tl.load(working_ptr + p).to(tl.int64), tl.load(scratch_ptr + p).to(tl.int64)
+                    pw = tl.where(p < live_bs, tl.load(working_ptr + p).to(tl.int64), -1)
+                    ps = tl.load(scratch_ptr + p).to(tl.int64)
                     dup = dup | tl.where(p_ok & ok & ((pw == w) | (ps == s)), 1, 0)
             ok = ok & (dup == 0)
             valid_mask = valid_mask | tl.where(ok, 1 << r, 0)
@@ -122,24 +129,27 @@ def _load_triton_kernels():
                 tl.store(out_indices_ptr + r * width + k, d_i32 + k)
 
     @triton.jit
-    def _kpool_write_body(
-        req_ptr, start_ptr, tail_start_ptr, write_loc_ptr, output_slots_ptr, effective_n_ptr,
+    def _kpool_write_common(
+        req_ptr, start_ptr, output_slots_ptr,
+        token_pages_ptr, out_rpt_ptr, plan_wl_ptr,
         vec_tail_ptr, vec_pool_ptr, vec_active_ptr, vec_cache_ptr, vec_comp_ptr,
         batch_size: tl.constexpr, width: tl.constexpr, pool_size: tl.constexpr, cand_pools: tl.constexpr,
-        request_slots, cache_slots, has_effective_n: tl.constexpr,
+        index_page_size: tl.constexpr, request_slots, cache_slots, live_bs,
+        max_seq_pages, rpt_cols, num_req_rows, page_size, tp_s0, tp_s1, rpt_s0, wl_s0,
     ):
         tail_size: tl.constexpr = width + pool_size
         req_mask = tl.full([], 0, tl.int32)
         cmask_lo, cmask_hi = tl.full([], 0, tl.int32), tl.full([], 0, tl.int32)
 
         for b in tl.static_range(batch_size):
-            slot0 = tl.load(output_slots_ptr + b * width).to(tl.int64)
+            b64 = tl.full([], b, tl.int64)
+            slot0 = tl.where(b < live_bs, tl.load(output_slots_ptr + b * width).to(tl.int64), 0)
             req_raw = tl.load(req_ptr + b).to(tl.int64)
             act = (slot0 > 0) & (req_raw >= 0) & (req_raw < request_slots)
             req_c = tl.minimum(tl.maximum(req_raw, 0), request_slots - 1)
-            st = tl.load(start_ptr + b).to(tl.int64)
-            eff = tl.minimum(tl.maximum(tl.load(effective_n_ptr + b).to(tl.int64), 0), width) if has_effective_n else tl.full([], width, tl.int64)
-            closed = tl.minimum(tl.maximum((st + eff) // pool_size - st // pool_size, 0), cand_pools)
+            st = tl.load(start_ptr + b).to(tl.int32).to(tl.int64)
+            base_pool = _floor_div(st, pool_size)
+            closed = tl.minimum(tl.maximum(_floor_div(st + width, pool_size) - base_pool, 0), cand_pools)
 
             for w in tl.static_range(width):
                 tl.store(vec_active_ptr + b * width + w, act)
@@ -147,7 +157,12 @@ def _load_triton_kernels():
             req_ok = act & (req_c >= 0) & (req_c <= batch_size)
             req_mask = req_mask | tl.where(req_ok, 1 << tl.where(req_ok, req_c.to(tl.int32), 0), 0)
             for p in tl.static_range(cand_pools):
-                wl = tl.load(write_loc_ptr + b * cand_pools + p).to(tl.int64)
+                wl = _compute_write_loc_elem(
+                    token_pages_ptr, out_rpt_ptr, req_raw, b64, base_pool, p,
+                    max_seq_pages, rpt_cols, num_req_rows, page_size, tp_s0, tp_s1, rpt_s0,
+                    pool_size, index_page_size,
+                )
+                tl.store(plan_wl_ptr + b64 * wl_s0 + p, wl)
                 done = act & (p < closed) & (wl >= 0) & (wl < cache_slots)
                 wl_c = tl.minimum(tl.maximum(wl, 0), cache_slots - 1)
                 tl.store(vec_comp_ptr + b * cand_pools + p, done)
@@ -170,68 +185,53 @@ def _load_triton_kernels():
             cache_found = tl.where(is_free, 1, cache_found)
 
         for b in tl.static_range(batch_size):
-            slot0 = tl.load(output_slots_ptr + b * width).to(tl.int64)
+            b64 = tl.full([], b, tl.int64)
+            slot0 = tl.where(b < live_bs, tl.load(output_slots_ptr + b * width).to(tl.int64), 0)
             req_raw = tl.load(req_ptr + b).to(tl.int64)
             act = (slot0 > 0) & (req_raw >= 0) & (req_raw < request_slots)
             req_c = tl.minimum(tl.maximum(req_raw, 0), request_slots - 1)
-            st, ts = tl.load(start_ptr + b).to(tl.int64), tl.load(tail_start_ptr + b).to(tl.int64)
-            eff = tl.minimum(tl.maximum(tl.load(effective_n_ptr + b).to(tl.int64), 0), width) if has_effective_n else tl.full([], width, tl.int64)
-            closed = tl.minimum(tl.maximum((st + eff) // pool_size - st // pool_size, 0), cand_pools)
+            st = tl.load(start_ptr + b).to(tl.int32).to(tl.int64)
+            base_pool = _floor_div(st, pool_size)
+            ts = base_pool * pool_size
             sbase = tl.where(act, req_c, safe_req) * tail_size
             for w in tl.static_range(width):
                 tidx = (st + w) % tail_size
-                tidx = tl.where(tidx < 0, tidx + tail_size, tidx)
-                tl.store(vec_tail_ptr + b * width + w, sbase + tidx)
+                tl.store(vec_tail_ptr + b * width + w, sbase + tl.where(tidx < 0, tidx + tail_size, tidx))
             for r in tl.static_range(pool_size):
                 for p in tl.static_range(cand_pools):
                     pidx = (ts + p * pool_size + r) % tail_size
-                    pidx = tl.where(pidx < 0, pidx + tail_size, pidx)
-                    tl.store(vec_pool_ptr + (r * batch_size + b) * cand_pools + p, sbase + pidx)
+                    tl.store(vec_pool_ptr + (r * batch_size + b) * cand_pools + p, sbase + tl.where(pidx < 0, pidx + tail_size, pidx))
             for p in tl.static_range(cand_pools):
-                wl = tl.load(write_loc_ptr + b * cand_pools + p).to(tl.int64)
-                done = act & (p < closed) & (wl >= 0) & (wl < cache_slots)
+                # 直接回读第一遍已写出的 plan_wl 与 vec_comp，避免重复计算 _compute_write_loc_elem
+                wl = tl.load(plan_wl_ptr + b64 * wl_s0 + p).to(tl.int64)
+                done = tl.load(vec_comp_ptr + b * cand_pools + p)
                 wl_c = tl.minimum(tl.maximum(wl, 0), cache_slots - 1)
                 tl.store(vec_cache_ptr + b * cand_pools + p, tl.where(done, wl_c, safe_cache))
 
     @triton.jit
-    def _short_index_body(pos_ptr, ends_ptr, out_ptr, row, batch_size: tl.constexpr, cols: tl.constexpr, BLOCK: tl.constexpr):
-        pos = tl.load(pos_ptr + row).to(tl.int64)
-        valid = (row < tl.load(ends_ptr + batch_size - 1).to(tl.int64)) & (pos >= 0)
-        for base in tl.static_range(0, cols, BLOCK):
-            col = base + tl.arange(0, BLOCK)
-            tl.store(out_ptr + row * cols + col, tl.where(valid & (col <= pos), col, -1), mask=col < cols)
-
-    @triton.jit
-    def _kpool_read_body(
-        pos_ptr, ends_ptr, lens_ptr, tails_ptr, pages_ptr,
-        out_ends_ptr, out_lens_ptr, out_tails_ptr, out_pages_ptr, out_keep_ptr, out_repl_ptr,
-        idx, rows: tl.constexpr, batch_size: tl.constexpr, cols: tl.constexpr,
-        page_cols, page_in_s0, page_out_s0, topk: tl.constexpr, pool_size: tl.constexpr, BLOCK_C: tl.constexpr,
+    def _write_verify_row_indices(
+        pos_ptr, out_keep_ptr, out_repl_ptr, row, end_total,
+        cols: tl.constexpr, topk: tl.constexpr, pool_size: tl.constexpr, is_short: tl.constexpr, BLOCK_C: tl.constexpr,
     ):
-        if idx < rows:
-            valid = idx < tl.load(ends_ptr + batch_size - 1).to(tl.int64)
-            visible = tl.where(valid, tl.load(pos_ptr + idx).to(tl.int64), 0) + 1
-            tail_start = (visible // pool_size) * pool_size
+        pos = tl.load(pos_ptr + row).to(tl.int64)
+        valid = row < end_total
+        row_off = row * cols
+        if is_short:
+            ok = valid & (pos >= 0)
+            for base in tl.static_range(0, cols, BLOCK_C):
+                col = base + tl.arange(0, BLOCK_C)
+                tl.store(out_repl_ptr + row_off + col, tl.where(ok & (col <= pos), col, -1), mask=col < cols)
+        else:
+            visible = tl.where(valid, pos, 0) + 1
+            tail_start = _floor_div(visible, pool_size) * pool_size
             history = tl.minimum(tail_start, topk)
-            diff_i32, tail_len, row_off = (tail_start - history).to(tl.int32), visible - tail_start, idx * cols
+            diff_i32, tail_len = (tail_start - history).to(tl.int32), visible - tail_start
             for base in tl.static_range(0, cols, BLOCK_C):
                 c = base + tl.arange(0, BLOCK_C)
                 m = c < cols
                 tl.store(out_keep_ptr + row_off + c, valid & (c < history), mask=m)
                 tail_c = c.to(tl.int64) - history
                 tl.store(out_repl_ptr + row_off + c, tl.where(valid & (tail_c >= 0) & (tail_c < tail_len), diff_i32 + c.to(tl.int32), -1), mask=m)
-        else:
-            b = idx - rows
-            if b < batch_size:
-                tl.store(out_ends_ptr + b, tl.load(ends_ptr + b))
-                tl.store(out_lens_ptr + b, tl.maximum(tl.load(lens_ptr + b), 1))
-                tl.store(out_tails_ptr + b, tl.load(tails_ptr + b))
-                in_base, out_base, col = b * page_in_s0, b * page_out_s0, 0
-                while col < page_cols:
-                    offs = col + tl.arange(0, BLOCK_C)
-                    m = offs < page_cols
-                    tl.store(out_pages_ptr + out_base + offs, tl.load(pages_ptr + in_base + offs, mask=m, other=0), mask=m)
-                    col += BLOCK_C
 
     @triton.jit
     def _stage_step(slot_ptr, kv_ptr, out_cache_loc_ptr, r, base_kv, row_ok, steps: tl.constexpr, step_idx: tl.constexpr, slot_is_i32: tl.constexpr):
@@ -277,58 +277,171 @@ def _load_triton_kernels():
         offs = tile * BLOCK_P + tl.arange(0, BLOCK_P)
         col_m = offs < page_cols
         pv = tl.load(token_pages_ptr + safe_row * tp_s0 + offs * tp_s1, mask=row_ok & col_m, other=0).to(tl.int64)
-        # Match Python/PyTorch floor division for negative sentinels (e.g. -1 // page_size == -1, not 0) with one division.
-        page_idx = tl.where(pv >= 0, pv, pv - page_size + 1) // page_size
+        page_idx = _floor_div(pv, page_size)
         tl.store(dst_pages_ptr + r * dst_s0 + offs, tl.where(row_ok, page_idx.to(tl.int32), 0), mask=col_m)
 
     @triton.jit
-    def _verify_prepare_fused_kernel(
+    def _compute_write_loc_elem(
+        token_pages_ptr, out_rpt_ptr, req_row, b, base_pool, p_idx,
+        max_seq_pages, rpt_cols, num_req_rows, page_size, tp_s0, tp_s1, rpt_s0,
+        pool_size: tl.constexpr, index_page_size: tl.constexpr,
+    ):
+        pool_id = base_pool + p_idx
+        pg = _floor_div(pool_id, index_page_size)
+        tp_row = tl.minimum(tl.maximum(pg * pool_size, 0), rpt_cols - 1)
+        row_ok = (req_row >= 0) & (req_row < num_req_rows)
+        use_tp = tp_row < max_seq_pages
+        safe_row = tl.where(row_ok, req_row, 0)
+        safe_col = tl.where(use_tp, tp_row, 0)
+        pv = tl.load(token_pages_ptr + safe_row * tp_s0 + safe_col * tp_s1, mask=use_tp & row_ok, other=0).to(tl.int64)
+        tp_val = _floor_div(pv, page_size).to(tl.int32).to(tl.int64)
+        old_val = tl.load(out_rpt_ptr + b * rpt_s0 + tp_row, mask=~use_tp, other=0).to(tl.int64)
+        rpt_v = tl.where(use_tp, tp_val, old_val)
+        return _floor_div(rpt_v, pool_size) * index_page_size + (pool_id - pg * index_page_size)
+
+    @triton.jit
+    def _dsa_page_table_tile_body(
+        token_pages_ptr, in_req_ptr, out_bt_ptr, out_rpt_ptr, out_ppt_ptr, out_pages_ptr,
+        rem, num_page_tiles, max_seq_pages, num_req_rows, page_size,
+        tp_s0, tp_s1, bt_cols, bt_s0, rpt_cols, rpt_s0, ppt_cols, ppt_s0, out_pages_s0,
+        batch_size: tl.constexpr, pool_size: tl.constexpr, write_out_pages: tl.constexpr,
+        BLOCK_P: tl.constexpr, BLOCK_POOL: tl.constexpr,
+    ):
+        b = rem // num_page_tiles
+        tile = rem - b * num_page_tiles
+        if b < batch_size:
+            b64 = b.to(tl.int64)
+            req_row = tl.load(in_req_ptr + b).to(tl.int64)
+            row_ok = (req_row >= 0) & (req_row < num_req_rows)
+            safe_row = tl.where(row_ok, req_row, 0)
+            offs = (tile * BLOCK_P + tl.arange(0, BLOCK_P)).to(tl.int64)
+            active_m = offs < max_seq_pages
+            pv = tl.load(token_pages_ptr + safe_row * tp_s0 + tl.where(active_m, offs, 0) * tp_s1, mask=active_m & row_ok, other=0).to(tl.int64)
+            page_val = _floor_div(pv, page_size).to(tl.int32)
+            tl.store(out_bt_ptr + b64 * bt_s0 + offs, tl.where(active_m, page_val, 0), mask=offs < bt_cols)
+            tl.store(out_rpt_ptr + b64 * rpt_s0 + offs, page_val, mask=active_m & (offs < rpt_cols))
+            p_offs = (tile * BLOCK_POOL + tl.arange(0, BLOCK_POOL)).to(tl.int64)
+            p_m = p_offs < ppt_cols
+            rcol = p_offs * pool_size
+            in_new = p_m & (rcol < max_seq_pages)
+            in_old = p_m & (rcol >= max_seq_pages) & (rcol < rpt_cols)
+            pv_p = tl.load(token_pages_ptr + safe_row * tp_s0 + tl.where(in_new, rcol, 0) * tp_s1, mask=in_new & row_ok, other=0).to(tl.int64)
+            new_rpt = _floor_div(pv_p, page_size).to(tl.int32)
+            old_rpt = tl.load(out_rpt_ptr + b64 * rpt_s0 + tl.where(in_old, rcol, 0), mask=in_old, other=0)
+            ppt_val = _floor_div(tl.where(in_new, new_rpt, old_rpt).to(tl.int64), pool_size).to(tl.int32)
+            tl.store(out_ppt_ptr + b64 * ppt_s0 + p_offs, ppt_val, mask=p_m)
+            if write_out_pages:
+                tl.store(out_pages_ptr + b64 * out_pages_s0 + p_offs, ppt_val, mask=p_m)
+
+    @triton.jit
+    def _dsa_meta_row_store(
+        b, in_seq_ptr, in_req_ptr, real_batch,
+        out_seq_ptr, out_cache_ptr, out_pqe_ptr, out_pkl_ptr, out_ptl_ptr,
+        plan_req_ptr, plan_ws_ptr, plan_tls_ptr,
+        width: tl.constexpr, pool_size: tl.constexpr,
+        out_seq_is_i32: tl.constexpr, plan_req_is_i32: tl.constexpr,
+    ):
+        seq64 = tl.load(in_seq_ptr + b).to(tl.int64)
+        req64 = tl.load(in_req_ptr + b).to(tl.int64)
+        ws = seq64.to(tl.int32)
+        cl = ws + width
+        out_seq = seq64 + width
+        q_end = (tl.minimum(b + 1, real_batch) * width).to(tl.int64)
+        klen = _floor_div(cl.to(tl.int64), pool_size)
+        tlen = cl.to(tl.int64) - klen * pool_size
+        base_pool = _floor_div(ws.to(tl.int64), pool_size)
+        tl.store(out_seq_ptr + b, out_seq.to(tl.int32) if out_seq_is_i32 else out_seq)
+        tl.store(out_cache_ptr + b, cl)
+        tl.store(out_pqe_ptr + b, q_end)
+        tl.store(out_pkl_ptr + b, klen)
+        tl.store(out_ptl_ptr + b, tlen)
+        tl.store(plan_req_ptr + b, req64.to(tl.int32) if plan_req_is_i32 else req64)
+        tl.store(plan_ws_ptr + b, ws)
+        tl.store(plan_tls_ptr + b, (base_pool * pool_size).to(tl.int32))
+        return req64, q_end, klen, tlen, base_pool
+
+    @triton.jit
+    def _verify_dsa_prepare_fused_kernel(
+        token_pages_ptr, in_req_ptr, in_seq_ptr, ctrl_ptr,
+        out_bt_ptr, out_seq_ptr, out_cache_ptr, out_rpt_ptr,
+        out_pqe_ptr, out_pkl_ptr, out_ptl_ptr, out_ppt_ptr,
+        plan_req_ptr, plan_ws_ptr, plan_tls_ptr, plan_wl_ptr,
         working_ptr, scratch_ptr, query_ptr,
         out_valid_ptr, out_invalid_ptr, out_conv_ptr, out_lengths_ptr,
         out_bounds_ptr, out_source_ptr, out_dest_ptr, out_indices_ptr,
-        working_slots, scratch_slots, has_query: tl.constexpr,
-        req_ptr, start_ptr, tail_start_ptr, write_loc_ptr, output_slots_ptr, effective_n_ptr,
-        vec_tail_ptr, vec_pool_ptr, vec_active_ptr, vec_cache_ptr, vec_comp_ptr,
-        request_slots, cache_slots, has_effective_n: tl.constexpr,
-        pos_ptr, ends_ptr, lens_ptr, tails_ptr, pages_ptr,
+        output_slots_ptr, vec_tail_ptr, vec_pool_ptr, vec_active_ptr, vec_cache_ptr, vec_comp_ptr,
+        pos_ptr, kv_mask_ptr,
         out_ends_ptr, out_lens_ptr, out_tails_ptr, out_pages_ptr, out_keep_ptr, out_repl_ptr,
-        page_cols, page_in_s0, page_out_s0,
+        working_slots, scratch_slots, request_slots, cache_slots,
+        num_req_rows, page_size, tp_s0, tp_s1,
+        bt_cols, bt_s0, rpt_cols, rpt_s0, ppt_cols, ppt_s0, wl_s0, out_pages_s0, num_page_tiles,
         batch_size: tl.constexpr, width: tl.constexpr, pool_size: tl.constexpr, cand_pools: tl.constexpr,
-        rows: tl.constexpr, cols: tl.constexpr, topk: tl.constexpr, is_short: tl.constexpr, BLOCK_C: tl.constexpr,
+        index_page_size: tl.constexpr, rows: tl.constexpr, cols: tl.constexpr, topk: tl.constexpr,
+        is_short: tl.constexpr, has_query: tl.constexpr, has_kv_mask: tl.constexpr,
+        out_seq_is_i32: tl.constexpr, plan_req_is_i32: tl.constexpr,
+        BLOCK_C: tl.constexpr, BLOCK_P: tl.constexpr, BLOCK_POOL: tl.constexpr,
     ):
+        """单核融合刷新页表/压缩池计划/线性缓存/短长索引准备张量（通过静态 4 元控制缓冲实现零重捕 Entry NPUGraph 重放）。"""
         pid = tl.program_id(0)
+        max_seq_pages = tl.load(ctrl_ptr + 0).to(tl.int64)
+        real_batch = tl.load(ctrl_ptr + 1).to(tl.int64)
+        live_bs = tl.load(ctrl_ptr + 2).to(tl.int64)
+        eff_end_total = tl.load(ctrl_ptr + 3).to(tl.int64)
+
         if pid == 0:
             _kda_refresh_body(
                 working_ptr, scratch_ptr, query_ptr,
                 out_valid_ptr, out_invalid_ptr, out_conv_ptr, out_lengths_ptr,
                 out_bounds_ptr, out_source_ptr, out_dest_ptr, out_indices_ptr,
-                batch_size, width, working_slots, scratch_slots, has_query,
+                batch_size, width, working_slots, scratch_slots, live_bs, has_query,
             )
+            live_tok = live_bs * width
+            for b in tl.static_range(batch_size):
+                _, q_end, klen, tlen, _ = _dsa_meta_row_store(
+                    b, in_seq_ptr, in_req_ptr, real_batch,
+                    out_seq_ptr, out_cache_ptr, out_pqe_ptr, out_pkl_ptr, out_ptl_ptr,
+                    plan_req_ptr, plan_ws_ptr, plan_tls_ptr,
+                    width, pool_size, out_seq_is_i32, plan_req_is_i32,
+                )
+                if not is_short:
+                    tl.store(out_ends_ptr + b, tl.minimum(q_end, live_tok) if batch_size > 1 else q_end)
+                    tl.store(out_lens_ptr + b, tl.maximum(klen, 1))
+                    tl.store(out_tails_ptr + b, tlen)
+                if has_kv_mask:
+                    mv = tl.where(b < live_bs, 1, 0).to(tl.uint8)
+                    for w in tl.static_range(width):
+                        tl.store(kv_mask_ptr + b * width + w, mv)
         elif pid == 1:
-            _kpool_write_body(
-                req_ptr, start_ptr, tail_start_ptr, write_loc_ptr, output_slots_ptr, effective_n_ptr,
+            _kpool_write_common(
+                in_req_ptr, in_seq_ptr, output_slots_ptr,
+                token_pages_ptr, out_rpt_ptr, plan_wl_ptr,
                 vec_tail_ptr, vec_pool_ptr, vec_active_ptr, vec_cache_ptr, vec_comp_ptr,
-                batch_size, width, pool_size, cand_pools, request_slots, cache_slots, has_effective_n,
+                batch_size, width, pool_size, cand_pools, index_page_size, request_slots, cache_slots, live_bs,
+                max_seq_pages, rpt_cols, num_req_rows, page_size, tp_s0, tp_s1, rpt_s0, wl_s0,
             )
-        elif is_short:
-            _short_index_body(pos_ptr, ends_ptr, out_repl_ptr, pid - 2, batch_size, cols, BLOCK_C)
+        elif pid < 2 + rows:
+            _write_verify_row_indices(pos_ptr, out_keep_ptr, out_repl_ptr, pid - 2, eff_end_total, cols, topk, pool_size, is_short, BLOCK_C)
         else:
-            _kpool_read_body(
-                pos_ptr, ends_ptr, lens_ptr, tails_ptr, pages_ptr,
-                out_ends_ptr, out_lens_ptr, out_tails_ptr, out_pages_ptr, out_keep_ptr, out_repl_ptr,
-                pid - 2, rows, batch_size, cols, page_cols, page_in_s0, page_out_s0, topk, pool_size, BLOCK_C,
+            _dsa_page_table_tile_body(
+                token_pages_ptr, in_req_ptr, out_bt_ptr, out_rpt_ptr, out_ppt_ptr, out_pages_ptr,
+                pid - 2 - rows, num_page_tiles, max_seq_pages, num_req_rows, page_size,
+                tp_s0, tp_s1, bt_cols, bt_s0, rpt_cols, rpt_s0, ppt_cols, ppt_s0, out_pages_s0,
+                batch_size, pool_size, not is_short, BLOCK_P, BLOCK_POOL,
             )
 
     globals().update({
+        "_floor_div": _floor_div,
         "_kda_refresh_body": _kda_refresh_body,
-        "_kpool_write_body": _kpool_write_body,
-        "_short_index_body": _short_index_body,
-        "_kpool_read_body": _kpool_read_body,
+        "_kpool_write_common": _kpool_write_common,
+        "_write_verify_row_indices": _write_verify_row_indices,
         "_stage_step": _stage_step,
+        "_compute_write_loc_elem": _compute_write_loc_elem,
+        "_dsa_page_table_tile_body": _dsa_page_table_tile_body,
+        "_dsa_meta_row_store": _dsa_meta_row_store,
     })
     _TRITON_KERNELS.update({
         "draft_stage": _draft_fast_stage_kernel,
-        "verify_prepare_fused": _verify_prepare_fused_kernel,
+        "verify_dsa_prepare_fused": _verify_dsa_prepare_fused_kernel,
     })
     _TRITON_READY = True
     return _TRITON_KERNELS
@@ -419,47 +532,14 @@ def try_triton_stage_draft_fast(
     )
 
 
-def try_triton_verify_prepare_fused(
-    working: torch.Tensor | None,
-    scratch: torch.Tensor | None,
-    query: torch.Tensor | None,
-    kda_outs: tuple[torch.Tensor | None, ...],
-    req: torch.Tensor,
-    write_start: torch.Tensor,
-    tail_logical_start: torch.Tensor,
-    write_loc: torch.Tensor,
-    output_slots: torch.Tensor,
-    effective_n: torch.Tensor | None,
-    vec_tensors: tuple[torch.Tensor, ...],
-    positions: torch.Tensor,
-    ends: torch.Tensor,
-    out_repl: torch.Tensor,
-    *,
-    batch: int,
-    width: int,
-    pool_size: int,
-    working_slots: int,
-    scratch_slots: int,
-    request_slots: int,
-    cache_slots: int,
-    is_short: bool = True,
-    read_inputs: tuple[torch.Tensor, ...] | None = None,
-    read_outs: tuple[torch.Tensor, ...] | None = None,
-    topk: int = 0,
+def _validate_verify_kda_kpool_outs(
+    working, scratch, query, kda_outs, output_slots, vec_tensors, positions, out_repl, *,
+    dev, batch: int, rows: int, pool_size: int, cand_pools: int,
+    extra_checks=(), extra_i64=(), extra_i32=(),
 ) -> bool:
-    """Pure-tensor entry point: fuse the three verify preparation stages (KDA + KPoolWrite + ShortIndex/KPoolRead) in one Triton kernel."""
+    """公共校验：Verify 融合核共享的 KDA、KPool 向量化输出、positions 与 out_repl 布局和 dtype。"""
     if (
-        working is None or scratch is None
-        or not (1 <= batch <= 16 and 1 <= width <= 8 and pool_size > 0)
-        or min(working_slots, scratch_slots, request_slots, cache_slots) <= 0
-    ):
-        return False
-    rows, cand_pools = batch * width, (width + pool_size - 1) // pool_size
-    dev = working.device
-    if (
-        cand_pools <= 0 or batch * cand_pools > 61
-        or scratch_slots < batch or request_slots <= batch or cache_slots <= batch * cand_pools
-        or len(kda_outs) != 8 or len(vec_tensors) != 5
+        len(kda_outs) != 8 or len(vec_tensors) != 5
         or out_repl is None or out_repl.ndim != 2 or int(out_repl.shape[0]) != rows or int(out_repl.shape[1]) <= 0
     ):
         return False
@@ -467,67 +547,189 @@ def try_triton_verify_prepare_fused(
     v_tail, v_pool, v_active, v_cache, v_comp = vec_tensors
     pool_elems, cand_elems = batch * pool_size * cand_pools, batch * cand_pools
     checks = (
-        (working, batch), (scratch, batch), (req, batch), (write_start, batch), (tail_logical_start, batch),
-        (write_loc, cand_elems), (output_slots, rows), (positions, rows), (ends, batch), (out_repl, rows),
-        *(([(query, batch + 1)] if query is not None else []) + ([(effective_n, batch)] if effective_n is not None else [])),
+        *extra_checks, (working, batch), (scratch, batch), (output_slots, rows), (positions, rows), (out_repl, rows),
+        *([(query, batch + 1)] if query is not None else []),
         (out_conv, batch), (out_lengths, batch), (out_bounds, batch + 1), (out_source, batch), (out_dest, batch),
         (out_indices, rows), (v_tail, rows), (v_pool, pool_elems), (v_cache, cand_elems),
     )
     bchecks = ((out_valid, batch), (out_invalid, batch), (v_active, rows), (v_comp, cand_elems))
-    if (
+    return not (
         any(t is None or t.device != dev or not t.is_contiguous() or t.dtype not in _INT_DTYPES or t.numel() < n for t, n in checks)
         or any(t is None or t.device != dev or not t.is_contiguous() or t.dtype != torch.bool or t.numel() < n for t, n in bchecks)
-        or any(t.dtype != torch.int64 for t in (out_conv, out_source, out_dest, v_tail, v_pool, v_cache))
-        or any(t.dtype != torch.int32 for t in (out_lengths, out_bounds, out_indices, out_repl))
+        or any(t.dtype != torch.int64 for t in (*extra_i64, out_conv, out_source, out_dest, v_tail, v_pool, v_cache))
+        or any(t.dtype != torch.int32 for t in (*extra_i32, out_lengths, out_bounds, out_indices, out_repl))
+    )
+
+
+def _validate_dsa_page_refresh(
+    tp, req, seq, ctrl, bt, oseq, ocache, rpt, pqe, pkl, ptl, ppt, plan_outs, *,
+    dev, batch: int, width: int, pool_size: int, page_size: int, index_page_size: int,
+    max_seq_pages: int, real_batch: int,
+):
+    """公共校验：Verify 图外 DSA 页表与写计划刷新布局及别名防护。"""
+    if (
+        not (1 <= batch <= 16 and 1 <= width <= 8 and pool_size in (2, 4, 8, 16))
+        or page_size <= 0 or index_page_size <= 0 or max_seq_pages <= 0
+        or not (0 <= real_batch <= batch) or len(plan_outs) != 4
+    ):
+        return None
+    cand_pools = (width + pool_size - 1) // pool_size
+    plan_req, plan_ws, plan_tls, plan_wl = plan_outs
+    if (
+        cand_pools <= 0 or batch * cand_pools > 61
+        or any(t is None or t.ndim != 2 for t in (tp, bt, rpt, ppt, plan_wl))
+        or int(tp.shape[0]) <= 0 or int(tp.shape[1]) < max_seq_pages
+        or any(int(t.shape[0]) != batch for t in (bt, rpt, ppt))
+        or tuple(plan_wl.shape) != (batch, cand_pools)
+    ):
+        return None
+    bt_cols, rpt_cols, ppt_cols = int(bt.shape[1]), int(rpt.shape[1]), int(ppt.shape[1])
+    if (
+        dev.type != "npu" or max_seq_pages > bt_cols or max_seq_pages > rpt_cols
+        or ppt_cols <= 0 or ppt_cols != (rpt_cols + pool_size - 1) // pool_size
+        or ctrl is None or ctrl.device != dev or not ctrl.is_contiguous() or ctrl.dtype != torch.int32 or ctrl.numel() < 4
+        or tp.device != dev or tp.dtype not in _INT_DTYPES
+        or plan_wl.device != dev or plan_wl.dtype != torch.int64 or plan_wl.stride(1) != 1
+        or any(t.device != dev or t.dtype != torch.int32 or t.stride(1) != 1 for t in (bt, rpt, ppt))
+        or seq.data_ptr() in (oseq.data_ptr(), ocache.data_ptr(), plan_ws.data_ptr(), plan_tls.data_ptr(), ctrl.data_ptr())
+        or req.data_ptr() == plan_req.data_ptr() or rpt.data_ptr() in (bt.data_ptr(), ppt.data_ptr(), tp.data_ptr())
+    ):
+        return None
+    block_p, block_pool = 256, 256 // pool_size
+    num_page_tiles = max(1, (max(bt_cols, rpt_cols, ppt_cols * pool_size) + block_p - 1) // block_p)
+    return cand_pools, plan_req, plan_ws, plan_tls, plan_wl, bt_cols, rpt_cols, ppt_cols, block_p, block_pool, num_page_tiles
+
+
+def _validate_dsa_read_outs(
+    is_short: bool, read_outs, fallback, *, dev, batch: int, rows: int, cols: int,
+    ppt_cols: int, topk: int, pool_size: int,
+):
+    """公共校验：DSA 长路径 read_outs 张量布局，短路径返回占位引用。"""
+    if is_short:
+        return fallback, fallback, fallback, fallback, fallback, 0, ()
+    if read_outs is None or len(read_outs) != 5 or topk <= 0 or cols != topk + pool_size - 1:
+        return None
+    out_ends, out_lens, out_tails, out_pages, out_keep = read_outs
+    if (
+        not _all_contig(out_ends, out_lens, out_tails, out_keep)
+        or out_pages is None or out_pages.ndim != 2 or int(out_pages.shape[0]) < batch
+        or int(out_pages.shape[1]) != ppt_cols or out_pages.stride(1) != 1
+        or any(t.device != dev for t in (out_ends, out_lens, out_tails, out_pages, out_keep))
+        or any(t.dtype != torch.int64 or t.numel() < batch for t in (out_ends, out_lens, out_tails))
+        or out_pages.dtype != torch.int32 or out_keep.dtype != torch.bool or out_keep.numel() < rows * cols
+    ):
+        return None
+    return out_ends, out_lens, out_tails, out_pages, out_keep, int(out_pages.stride(0)), _dtypes(
+        out_ends, out_lens, out_tails, out_pages,
+    )
+
+
+def try_triton_verify_dsa_prepare_fused(
+    token_pages: torch.Tensor,
+    in_req_indices: torch.Tensor,
+    in_seq_lens: torch.Tensor,
+    ctrl_tensor: torch.Tensor,
+    out_block_tables: torch.Tensor,
+    out_seq_lens: torch.Tensor,
+    out_cache_lens: torch.Tensor,
+    out_real_page_table: torch.Tensor,
+    out_pool_query_ends: torch.Tensor,
+    out_pool_key_lens: torch.Tensor,
+    out_pool_tail_lens: torch.Tensor,
+    out_pool_page_table: torch.Tensor,
+    plan_outs: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    working: torch.Tensor | None,
+    scratch: torch.Tensor | None,
+    query: torch.Tensor | None,
+    kda_outs: tuple[torch.Tensor | None, ...],
+    output_slots: torch.Tensor,
+    vec_tensors: tuple[torch.Tensor, ...],
+    positions: torch.Tensor,
+    out_repl: torch.Tensor,
+    *,
+    batch: int,
+    width: int,
+    pool_size: int,
+    page_size: int,
+    index_page_size: int,
+    max_seq_pages: int,
+    real_batch: int,
+    live_bs: int,
+    working_slots: int,
+    scratch_slots: int,
+    request_slots: int,
+    cache_slots: int,
+    dsa_kv_mask: torch.Tensor | None = None,
+    is_short: bool = True,
+    read_outs: tuple[torch.Tensor, ...] | None = None,
+    topk: int = 0,
+) -> bool:
+    """纯张量入口：单核融合刷新图外页表/计划与 Verify 准备缓冲区（支持零重捕 Entry NPUGraph 重放）。"""
+    if (
+        working is None or scratch is None or not (1 <= live_bs <= batch)
+        or min(working_slots, scratch_slots, request_slots, cache_slots) <= 0
     ):
         return False
+    dev = working.device
+    meta = _validate_dsa_page_refresh(
+        token_pages, in_req_indices, in_seq_lens, ctrl_tensor,
+        out_block_tables, out_seq_lens, out_cache_lens, out_real_page_table,
+        out_pool_query_ends, out_pool_key_lens, out_pool_tail_lens, out_pool_page_table, plan_outs,
+        dev=dev, batch=batch, width=width, pool_size=pool_size, page_size=page_size,
+        index_page_size=index_page_size, max_seq_pages=max_seq_pages, real_batch=real_batch,
+    )
+    if meta is None:
+        return False
+    rows = batch * width
+    cand_pools, plan_req, plan_ws, plan_tls, plan_wl, bt_cols, rpt_cols, ppt_cols, block_p, block_pool, num_page_tiles = meta
+    if (
+        scratch_slots < batch or request_slots <= batch or cache_slots <= batch * cand_pools
+        or not _validate_verify_kda_kpool_outs(
+            working, scratch, query, kda_outs, output_slots, vec_tensors, positions, out_repl,
+            dev=dev, batch=batch, rows=rows, pool_size=pool_size, cand_pools=cand_pools,
+            extra_checks=(
+                (in_req_indices, batch), (in_seq_lens, batch), (out_seq_lens, batch), (out_cache_lens, batch),
+                (out_pool_query_ends, batch), (out_pool_key_lens, batch), (out_pool_tail_lens, batch),
+                (plan_req, batch), (plan_ws, batch), (plan_tls, batch),
+            ),
+            extra_i64=(out_pool_query_ends, out_pool_key_lens, out_pool_tail_lens),
+            extra_i32=(out_cache_lens, plan_ws, plan_tls),
+        )
+        or (dsa_kv_mask is not None and (dsa_kv_mask.device != dev or not dsa_kv_mask.is_contiguous() or dsa_kv_mask.dtype != torch.uint8 or dsa_kv_mask.numel() < rows))
+    ):
+        return False
+    out_valid, out_invalid, out_conv, out_lengths, out_bounds, out_source, out_dest, out_indices = kda_outs
     cols = int(out_repl.shape[1])
-    if is_short:
-        lens = tails = pages = out_ends = out_lens = out_tails = out_pages = out_keep = ends
-        page_cols, page_in_s0, page_out_s0, grid = 0, 0, 0, (2 + rows,)
-        extra_dtypes = ()
-    else:
-        if read_inputs is None or read_outs is None or len(read_inputs) != 3 or len(read_outs) != 5 or topk <= 0 or cols != topk + pool_size - 1:
-            return False
-        lens, tails, pages = read_inputs
-        out_ends, out_lens, out_tails, out_pages, out_keep = read_outs
-        if (
-            not _all_contig(lens, tails, out_ends, out_lens, out_tails, out_keep)
-            or pages.ndim != 2 or out_pages.ndim != 2 or int(pages.shape[1]) <= 0
-            or int(pages.shape[0]) < batch or int(out_pages.shape[0]) < batch
-            or int(out_pages.shape[1]) < int(pages.shape[1])
-            or pages.stride(1) != 1 or out_pages.stride(1) != 1
-            or any(t.device != dev for t in (lens, tails, pages, out_ends, out_lens, out_tails, out_pages, out_keep))
-            or any(t.dtype not in _INT_DTYPES or t.numel() < batch for t in (lens, tails, out_ends, out_lens, out_tails))
-            or pages.dtype not in _INT_DTYPES or out_pages.dtype not in _INT_DTYPES
-            or out_ends.dtype != ends.dtype or out_lens.dtype != lens.dtype
-            or out_tails.dtype != tails.dtype or out_pages.dtype != pages.dtype
-            or out_keep.dtype != torch.bool or out_keep.numel() < rows * cols
-        ):
-            return False
-        page_cols, page_in_s0, page_out_s0 = int(pages.shape[1]), int(pages.stride(0)), int(out_pages.stride(0))
-        grid = (2 + rows + batch,)
-        extra_dtypes = _dtypes(lens, tails, pages, out_ends, out_lens, out_tails, out_pages)
+    read_spec = _validate_dsa_read_outs(
+        is_short, read_outs, out_pool_query_ends,
+        dev=dev, batch=batch, rows=rows, cols=cols, ppt_cols=ppt_cols, topk=topk, pool_size=pool_size,
+    )
+    if read_spec is None:
+        return False
+    out_ends, out_lens, out_tails, out_pages, out_keep, out_pages_s0, extra_dtypes = read_spec
+    out_seq_is_i32, plan_req_is_i32 = out_seq_lens.dtype == torch.int32, plan_req.dtype == torch.int32
     ckey = (
-        is_short, batch, width, pool_size, cand_pools, cols, topk if not is_short else 0,
-        query is not None, effective_n is not None,
-        *_dtypes(
-            working, scratch, query, out_valid, out_conv, out_lengths, out_bounds, out_source, out_dest, out_indices,
-            req, write_start, tail_logical_start, write_loc, output_slots, effective_n,
-            *vec_tensors, positions, ends, out_repl,
-        ),
+        is_short, batch, width, pool_size, cand_pools, index_page_size, cols, 0 if is_short else topk,
+        query is not None, dsa_kv_mask is not None, out_seq_is_i32, plan_req_is_i32,
+        *_dtypes(token_pages, in_req_indices, in_seq_lens, out_seq_lens, plan_req, working, scratch, query, output_slots, positions),
         *extra_dtypes,
     )
     return _launch_triton(
-        "verify_prepare_fused", dev, ckey, grid,
+        "verify_dsa_prepare_fused", dev, ckey, (2 + rows + batch * num_page_tiles,),
+        token_pages, in_req_indices, in_seq_lens, ctrl_tensor,
+        out_block_tables, out_seq_lens, out_cache_lens, out_real_page_table,
+        out_pool_query_ends, out_pool_key_lens, out_pool_tail_lens, out_pool_page_table,
+        plan_req, plan_ws, plan_tls, plan_wl,
         working, scratch, query if query is not None else working,
         out_valid, out_invalid, out_conv, out_lengths, out_bounds, out_source, out_dest, out_indices,
-        working_slots, scratch_slots, query is not None,
-        req, write_start, tail_logical_start, write_loc, output_slots, effective_n if effective_n is not None else req,
-        *vec_tensors, request_slots, cache_slots, effective_n is not None,
-        positions, ends, lens, tails, pages,
+        output_slots, *vec_tensors, positions, dsa_kv_mask if dsa_kv_mask is not None else out_valid,
         out_ends, out_lens, out_tails, out_pages, out_keep, out_repl,
-        page_cols, page_in_s0, page_out_s0,
-        batch_size=batch, width=width, pool_size=pool_size, cand_pools=cand_pools,
-        rows=rows, cols=cols, topk=topk, is_short=is_short, BLOCK_C=256,
+        working_slots, scratch_slots, request_slots, cache_slots,
+        int(token_pages.shape[0]), int(page_size), int(token_pages.stride(0)), int(token_pages.stride(1)),
+        bt_cols, int(out_block_tables.stride(0)), rpt_cols, int(out_real_page_table.stride(0)),
+        ppt_cols, int(out_pool_page_table.stride(0)), int(plan_wl.stride(0)), out_pages_s0, num_page_tiles,
+        batch_size=batch, width=width, pool_size=pool_size, cand_pools=cand_pools, index_page_size=int(index_page_size),
+        rows=rows, cols=cols, topk=topk, is_short=is_short, has_query=query is not None,
+        has_kv_mask=dsa_kv_mask is not None, out_seq_is_i32=out_seq_is_i32, plan_req_is_i32=plan_req_is_i32,
+        BLOCK_C=256, BLOCK_P=block_p, BLOCK_POOL=block_pool,
     )

@@ -8,6 +8,7 @@ from typing import NamedTuple
 import torch
 
 from sgl_npu_mega.integration.tensor_bind import AddressChangedError
+from sgl_npu_mega.operators.ascendc._payload import make_tensor_attr_guard, make_tensor_layout_guard
 
 
 def tensor_layout_meta(tensor: torch.Tensor | None):
@@ -70,8 +71,12 @@ def _index_quant_buffers(view, idx):
 
 
 def _kpool_buffers(pool, layer, expected=_UNBOUND):
-    route = pool.layer_router.read(layer)
-    view, idx = route.view, route.view_layer_id
+    router = getattr(pool, "layer_router", None)
+    if router is not None:
+        route = router.read(layer)
+        view, idx = route.view, route.view_layer_id
+    else:
+        view, idx = pool, layer
     if expected is not _UNBOUND and idx != expected:
         raise AddressChangedError(_STORAGE_CHANGED)
     if idx not in view.indexer_layer_id_to_slot or not view.kpool_use_compress:
@@ -172,11 +177,11 @@ def _spec_matches(t, spec) -> bool:
     if spec is None:
         return t is None
     c, p, s, st, dt, dv, off = spec
-    if t is c:
-        return (t.data_ptr() == p and t.shape == s and t.stride() == st
-                and t.dtype == dt and t.device == dv and t.storage_offset() == off)
-    return (isinstance(t, torch.Tensor) and t.data_ptr() == p and t.shape == s
-            and t.stride() == st and t.dtype == dt and t.device == dv and t.storage_offset() == off)
+    return (
+        (t is c or isinstance(t, torch.Tensor))
+        and t.data_ptr() == p and t.shape == s and t.stride() == st
+        and t.dtype == dt and t.device == dv and t.storage_offset() == off
+    )
 
 
 def _quant_matches(view, idx, specs):
@@ -247,6 +252,21 @@ class _KVBuffers:
         return (layer, off, _spec(raw)) if _spec_matches(physical, spec) else None
 
 
+def _build_root_attr_guard(roots):
+    """为一组 (owner, attr_name, spec) 去重构造 owner 元组与 C++ TensorAttrGuard。"""
+    owner_ids: dict[int, int] = {}
+    root_owners: list[object] = []
+    attr_entries = []
+    for owner, name, spec in roots:
+        oid = owner_ids.get(id(owner))
+        if oid is None:
+            oid = len(root_owners)
+            owner_ids[id(owner)] = oid
+            root_owners.append(owner)
+        attr_entries.append((oid, name, spec[0]))
+    return tuple(root_owners), (make_tensor_attr_guard(attr_entries) if attr_entries else None)
+
+
 class TargetCacheGuard:
     """Views can be recreated by getters. Compare their layouts with minimal per-step overhead."""
 
@@ -257,18 +277,19 @@ class TargetCacheGuard:
         self.pool, self.requests = full.token_to_kv_pool, linear.req_to_token_pool
         full_map, mamba_map = self.pool.full_attention_layer_id_mapping, self.requests.mamba_map
         self._n_full, self._n_mamba = len(full_map), len(mamba_map)
-        full_entries = []
-        for layer in full_map:
-            idx, index, key, score, *extras = _kpool_buffers(self.pool, layer)
-            full_entries.append((layer, _spec(self.pool.get_kv_buffer(layer)[0]), idx, _spec(index), _spec(key), _spec(score), tuple(map(_spec, extras))))
+        self._full_entries = tuple(
+            (layer, _spec(self.pool.get_kv_buffer(layer)[0]), idx, _spec(index), _spec(key), _spec(score), tuple(map(_spec, extras)))
+            for layer in full_map
+            for idx, index, key, score, *extras in (_kpool_buffers(self.pool, layer),)
+        )
         lin_entries = []
         for layer in mamba_map:
             state = linear.state_layer_cache(layer)
             if len(state.conv) != 1:
                 raise ValueError(f"layer {layer} requires one KDA convolution state")
             lin_entries.append((layer, _spec(state.conv[0]), _spec(state.temporal), None if decode else _spec(state.intermediate_ssm)))
-        self._full_entries, self._lin_entries = tuple(full_entries), tuple(lin_entries)
-        self._fast_full = self._build_fast_full(self.pool, full_entries)
+        self._lin_entries = tuple(lin_entries)
+        self._fast_full = self._build_fast_full(self.pool, self._full_entries)
         self._fast_lin = self._build_fast_lin(linear, lin_entries, decode=decode)
 
     @classmethod
@@ -292,11 +313,10 @@ class TargetCacheGuard:
         layers = getattr(router, "_layers", None)
         if not isinstance(layers, dict) or len(layers) != len(full_entries):
             layers = None
-        # Prove each layer slice's pointer, shape, and stride at bind time; validate root tensors on replay while still checking list entries individually.
         roots = [
-            (kv.owner, name, _spec(tensor))
+            (kv.owner, name, _spec(t))
             for name in ("k_buffer", "v_buffer")
-            if isinstance(kv.buffers, torch.Tensor) and isinstance(tensor := getattr(kv.owner, name, None), torch.Tensor)
+            if isinstance(kv.buffers, torch.Tensor) and isinstance(t := getattr(kv.owner, name, None), torch.Tensor)
         ]
         views = {}
         for layer, kv_spec, exp_idx, idx_spec, key_spec, score_spec, extras in full_entries:
@@ -313,8 +333,7 @@ class TargetCacheGuard:
                 return None
             slot, tail_idx = slot_map[idx], idx - start_layer
             vspecs = (idx_spec, key_spec, score_spec)
-            vpos = (slot, tail_idx, tail_idx)
-            if any(not (0 <= p < len(b)) or not _spec_matches(b[p], s) for b, p, s in zip(vbufs, vpos, vspecs)):
+            if any(not (0 <= p < len(b)) or not _spec_matches(b[p], s) for b, p, s in zip(vbufs, (slot, tail_idx, tail_idx), vspecs)):
                 return None
             scale = getattr(view, "index_k_scale_buffer", None)
             batched_scale = bool(extras) and isinstance(scale, torch.Tensor)
@@ -331,26 +350,40 @@ class TargetCacheGuard:
             group = views[id(view)]
             if group[4:6] != (batched_scale, bool(extras)):
                 return None
-            group[-1].append((layer, route, idx, *binding, slot, tail_idx, vspecs, extras))
-        return kv, mapping.copy(), router, layers, tuple(views.values()), tuple(roots)
+            group[-1].append((layer, route, idx, binding[0], binding[1], slot, tail_idx, extras))
+        kv_guard = make_tensor_layout_guard(kv.buffers) if type(kv.buffers) in (list, tuple) else None
+        if type(kv.buffers) in (list, tuple) and kv_guard is None:
+            return None
+        root_owners, root_guard = _build_root_attr_guard(tuple(roots))
+        if root_guard is None and roots:
+            return None
+        guarded_views = []
+        for group in views.values():
+            index, tail_key, tail_score = group[3]
+            if not isinstance(index, torch.Tensor):
+                return None
+            key_guard = make_tensor_layout_guard(tail_key) if type(tail_key) in (list, tuple) else None
+            score_guard = make_tensor_layout_guard(tail_score) if type(tail_score) in (list, tuple) else None
+            if (type(tail_key) in (list, tuple) and key_guard is None) or (type(tail_score) in (list, tuple) and score_guard is None):
+                return None
+            guarded_views.append((*group, key_guard, score_guard))
+        return kv, kv_guard, mapping.copy(), router, layers, tuple(guarded_views), root_owners, root_guard
 
     @staticmethod
     def _build_fast_lin(linear, lin_entries, *, decode: bool):
         if not lin_entries or not hasattr(linear, "state_layer") or not hasattr(linear, "token_to_kv_pool"):
             return None
-        lin_pool, route = linear.token_to_kv_pool, linear.state_layer(lin_entries[0][0])
-        shared_view = route.view
+        lin_pool, shared_view = linear.token_to_kv_pool, linear.state_layer(lin_entries[0][0]).view
         mc = getattr(shared_view, "mamba_cache", None)
         convs = getattr(mc, "conv", None)
         if not isinstance(convs, (list, tuple)) or len(convs) != 1:
             return None
         roots = (convs[0], getattr(mc, "temporal", None)) + (() if decode else (getattr(mc, "intermediate_ssm", None),))
-        if not all(isinstance(t, torch.Tensor) for t in roots):
+        if not all(isinstance(t, torch.Tensor) for t in roots) or (lin_guard := make_tensor_layout_guard(roots)) is None:
             return None
         pairs = []
         for layer, *specs in lin_entries:
-            if pairs:
-                route = linear.state_layer(layer)
+            route = linear.state_layer(layer)
             idx = route.view_layer_id
             if route.view is not shared_view or any(not 0 <= idx < t.shape[0] or t[idx].data_ptr() != spec[1] for t, spec in zip(roots, specs)):
                 return None
@@ -359,53 +392,53 @@ class TargetCacheGuard:
         lr = getattr(lin_pool, "layer_router", None)
         pl = getattr(lr, "_part_layers", None)
         ps = dict(pl) if isinstance(pl, dict) and len(pl) >= len(pairs) and not getattr(lr, "_parts_load_layer_wise", False) else None
-        specs = tuple(_spec(t) for t in roots) + ((None,) if decode else ())
-        return (lin_pool, shared_view, mc, *specs, tuple(pairs), dict(mamba_map) if isinstance(mamba_map, dict) else None, lr, pl, ps)
+        return (lin_pool, shared_view, mc, decode, tuple(pairs), dict(mamba_map) if isinstance(mamba_map, dict) else None, lr, pl, ps, lin_guard)
 
     def _verify_fast_full(self, pool, full_map) -> bool:
         if self._fast_full is None:
             return False
-        kv, map_snap, router, layers, views, roots = self._fast_full
-        for owner, name, spec in roots:
-            if not _spec_matches(getattr(owner, name, None), spec):
-                raise AddressChangedError(_STORAGE_CHANGED)
+        kv, kv_guard, map_snap, router, layers, views, root_owners, root_guard = self._fast_full
+        if root_guard is not None and root_guard.check_tuple(root_owners) != 1:
+            raise AddressChangedError(_STORAGE_CHANGED)
         if (
             not kv.matches(pool) or not isinstance(full_map, dict) or full_map != map_snap
             or pool.layer_router is not router or getattr(router, "_pool", pool) is not pool
             or (layers is not None and (getattr(router, "_layers", None) is not layers or len(layers) != len(map_snap)))
         ):
             return False
-        kv_off, k_buf = kv.owner._kv_local_offset, kv.buffers
-        check_k = not isinstance(k_buf, torch.Tensor)
-        for view, start, dtype, vbufs, batched_scale, quant, items in views:
+        if kv_guard is not None and kv_guard.check_many(kv.buffers) != 1:
+            raise AddressChangedError(_STORAGE_CHANGED)
+        kv_off = kv.owner._kv_local_offset
+        kv_rows = kv.buffers.shape[0] if isinstance(kv.buffers, torch.Tensor) else _rows(kv.buffers)
+        for view, start, dtype, vbufs, batched_scale, quant, items, key_guard, score_guard in views:
             if any(getattr(o, "indexer_kv_store_int8", False) or getattr(o, "indexer_quant", quant) != quant for o in (pool, view)):
                 raise AddressChangedError(_STORAGE_CHANGED)
             attrs = self._full_view_attrs(view)
-            if attrs is None or attrs[:2] != (start, dtype) or any(a is not b for a, b in zip(attrs[3:], vbufs)):
+            if attrs is None or attrs[0] != start or attrs[1] != dtype or any(a is not b for a, b in zip(attrs[3:], vbufs, strict=True)):
                 return False
-            slots, check_v = attrs[2], tuple(not isinstance(b, torch.Tensor) for b in vbufs)
-            for layer, original, idx, kv_layer, off, k_spec, slot, tail_idx, vspecs, extras in items:
-                # Check route identity and fields, including in-place changes that a shallow dict copy misses.
+            slots = attrs[2]
+            index, tail_key, tail_score = vbufs
+            if (key_guard is not None and key_guard.check_many(tail_key) != 1) or (
+                score_guard is not None and score_guard.check_many(tail_score) != 1
+            ):
+                raise AddressChangedError(_STORAGE_CHANGED)
+            n_index, n_key, n_score = _rows(index), _rows(tail_key), _rows(tail_score)
+            for layer, original, idx, kv_layer, off, slot, tail_idx, extras in items:
                 route = layers.get(layer) if layers is not None else router.read(layer)
-                vpos = (slot, tail_idx, tail_idx)
                 if (
                     (layers is not None and route is not original) or route.view is not view or route.view_layer_id != idx
-                    or kv_off(kv_layer) != off or slots.get(idx) != slot or off >= _rows(k_buf)
-                    or any(p >= _rows(b) for p, b in zip(vpos, vbufs))
+                    or kv_off(kv_layer) != off or slots.get(idx) != slot
+                    or off >= kv_rows or slot >= n_index or tail_idx >= n_key or tail_idx >= n_score
                 ):
                     return False
-                if (
-                    (extras and not batched_scale and not _quant_matches(view, idx, extras))
-                    or (check_k and not _spec_matches(k_buf[off], k_spec))
-                    or any(chk and not _spec_matches(b[p], s) for chk, b, p, s in zip(check_v, vbufs, vpos, vspecs))
-                ):
+                if extras and not batched_scale and not _quant_matches(view, idx, extras):
                     raise AddressChangedError(_STORAGE_CHANGED)
         return True
 
     def _verify_fast_lin(self, linear, mamba_map) -> bool:
         if self._fast_lin is None:
             return False
-        lin_pool, exp_view, exp_mc, conv_spec, temp_spec, inter_spec, route_pairs, map_snap, lr, pl, ps = self._fast_lin
+        lin_pool, exp_view, exp_mc, decode, route_pairs, map_snap, lr, pl, ps, lin_guard = self._fast_lin
         if linear.token_to_kv_pool is not lin_pool:
             return False
         if not (
@@ -423,8 +456,11 @@ class TargetCacheGuard:
         mc = exp_view.mamba_cache
         if mc is not exp_mc or len(mc.conv) != 1:
             return False
-        _require_specs((mc.conv[0], conv_spec), (mc.temporal, temp_spec), (mc.intermediate_ssm if inter_spec is not None else None, inter_spec))
-        return True
+        cur = (mc.conv[0], mc.temporal) if decode else (mc.conv[0], mc.temporal, mc.intermediate_ssm)
+        rc = lin_guard.check_many(cur)
+        if rc == 0:
+            raise AddressChangedError(_STORAGE_CHANGED)
+        return rc == 1
 
     def verify(self, backend):
         full, linear = getattr(backend, "full_attn_backend", None), getattr(backend, "linear_attn_backend", None)
@@ -463,19 +499,23 @@ class DraftCacheGuard:
         self.pool, self.layer, self.layout = pool, layer, tensor_layout_meta(latent)
         self._kv = _KVBuffers(pool)
         self._binding = self._kv.bind(pool, layer, _spec(latent)) if self._kv.matches(pool) else None
+        self._root_guard = (
+            make_tensor_layout_guard((self._kv.buffers,))
+            if self._binding is not None and type(self._kv.buffers) is torch.Tensor else None
+        )
 
     def verify(self, pool):
         kv = self._kv
-        if pool is self.pool and self._binding is not None and kv.matches(pool):
-            layer, off, spec = self._binding
-            if (
-                (kv.inner is None or pool.full_attention_layer_id_mapping.get(self.layer) == layer)
-                and kv.owner._kv_local_offset(layer) == off and off < _rows(kv.buffers)
-                and _spec_matches(kv.buffers[off], spec)
-            ):
-                return
+        if (
+            pool is self.pool and self._binding is not None and self._root_guard is not None and kv.matches(pool)
+            and (kv.inner is None or pool.full_attention_layer_id_mapping.get(self.layer) == self._binding[0])
+            and kv.owner._kv_local_offset(self._binding[0]) == self._binding[1]
+            and self._root_guard.check_many((kv.buffers,)) == 1
+        ):
+            return
         if pool is not self.pool or self.layout != tensor_layout_meta(pool.get_kv_buffer(self.layer)[0]):
             raise AddressChangedError("GLM-5.3-Flash Draft KV pool or storage changed, rebuild graph")
+
 
 
 class KdaVerifyMetadata(NamedTuple):
@@ -508,8 +548,14 @@ def validate_host_kda_slots(working, scratch, *, batch_size: int, working_slots:
     for name, src in (("working", working), ("scratch", scratch)):
         if isinstance(src, torch.Tensor) and src.device.type != "cpu":
             raise TypeError(f"GLM-5.3-Flash host KDA {name} slot mirror must reside on CPU, got {src.device}")
-    w_vals = _host_prefix(working, batch_size)
-    s_vals = _host_prefix(scratch, batch_size)
+    if batch_size == 1:
+        # 单请求批次绝不可能存在跨请求重复 slot，快速完成长度校验避免 .tolist()/set 开销。
+        for name, src in (("working", working), ("scratch", scratch)):
+            n = src.numel() if isinstance(src, torch.Tensor) else len(src)
+            if n < 1:
+                raise ValueError(f"GLM-5.3-Flash Verify KDA host slot mirror shorter than batch_size=1 ({name}=0)")
+        return
+    w_vals, s_vals = _host_prefix(working, batch_size), _host_prefix(scratch, batch_size)
     if len(w_vals) < batch_size or len(s_vals) < batch_size:
         raise ValueError(
             f"GLM-5.3-Flash Verify KDA host slot mirror shorter than batch_size={batch_size} "
@@ -680,15 +726,9 @@ class WrittenKV(NamedTuple):
 
 
 def dynamic_quant_128(x):
-    blocks = x.reshape(-1, 128)
-    if x.device.type == "npu":
-        import torch_npu
+    import torch_npu
 
-        return torch_npu.npu_dynamic_quant(blocks, dst_type=FP8)
-    values = blocks.float()
-    scale = values.abs().amax(-1) / 448.0
-    divisor = torch.where(scale == 0, 1.0, scale)
-    return (values / divisor[:, None]).clamp(-448, 448).to(FP8), scale
+    return torch_npu.npu_dynamic_quant(x.reshape(-1, 128), dst_type=FP8)
 
 
 def masked_write(table, rows, mask, values, *, protect_zero=False):
@@ -711,21 +751,17 @@ def write_fp8_kv(capture, kv, slots, mask, update):
         or update.numel() != count * 512 or kv.dtype != FP8 or kv.shape[-1] != 528
     ):
         raise ValueError("invalid FP8 KV write buffers or mask")
+    from bladert.graph.capture import UnsupportedNativeCapture
+    from sgl_npu_mega.operators.ascendc.dsa_masked_scatter import pack_scatter_rope0
+
+    if capture is None:
+        raise UnsupportedNativeCapture("GLM-5.3-Flash FP8 KV write requires active static capture")
     table = kv.view(-1, 528)
     latent, scale = dynamic_quant_128(update)
-    latent, scale = latent.view(-1, 512), scale.view(-1, 4)
-    if capture is not None:
-        from sgl_npu_mega.operators.ascendc.dsa_masked_scatter import pack_scatter_rope0
-
-        written = pack_scatter_rope0(capture, table, slots, mask, latent, scale)
-        if written is not None:
-            return written.view_as(kv)
-        from bladert.graph.capture import UnsupportedNativeCapture
-
-        # Avoid falling back to a 2-tensor uint8 torch.cat during capture, which would dispatch to the BF16 ConcatD contract.
+    written = pack_scatter_rope0(capture, table, slots, mask, latent.view(-1, 512), scale.view(-1, 4))
+    if written is None:
         raise UnsupportedNativeCapture("GLM-5.3-Flash FP8 KV capture requires pack_scatter_dsa_fp8_rope0")
-    packed = torch.cat((latent.view(torch.uint8), scale.view(torch.uint8)), dim=-1)
-    return masked_write(table, slots, mask, packed.view(FP8), protect_zero=True).view_as(kv)
+    return written.view_as(kv)
 
 
 def write_bf16_masked_kv(capture, table_2d, slots, mask, update_2d, *, context: str):
@@ -776,7 +812,7 @@ def split_kv_parts_for_rows(rows: int) -> int:
     return 1
 
 
-def fp8_sparse_mla(capture, query, kv, indices, pages, ends, lengths, *, scale, zero_rope=None, split_meta_cache=None):
+def fp8_sparse_mla(capture, query, kv, indices, pages, ends, lengths, *, scale, zero_rope=None, split_meta_cache=None, preload_weights=False):
     packed = kv.view(torch.uint8)
     if capture is not None:
         from sgl_npu_mega.operators.native.sgl_sparse_flash_attention import sgl_sparse_flash_attention_fp8_rope0
@@ -809,6 +845,7 @@ def fp8_sparse_mla(capture, query, kv, indices, pages, ends, lengths, *, scale, 
                     )
                     return attention_lse_merge(
                         partial_out, s_max, s_sum, rows=int(query.size(0)), parts=parts, blocks=merge_blocks,
+                        preload_weights=preload_weights,
                     )
 
         return sgl_sparse_flash_attention_fp8_rope0().capture_inputs(
@@ -936,24 +973,17 @@ def _safe_inactive_slot(indices_1d, valid_1d, cand):
     return (~((cand[:, None] == indices_1d[None, :]) & valid_1d[None, :]).any(dim=1)).to(torch.int64).argmax()
 
 
-class KPoolDecodeBinding:
-    """Maintain fixed-address vectorized KPool write metadata for a non-MTP Decode bucket (width=1, cand_pools=1)."""
+class _KPoolWriteBindingBase:
+    """KPool Decode/Verify 固定地址向量化写绑定公共基类。"""
 
-    def __init__(self, pages, requests, positions, lengths, output_slots, *, batch, pool_size, request_slots, tail_size, cache_pages):
-        self.batch, self.width, self.pool_size, self.cand_pools = batch, 1, pool_size, 1
-        self.request_slots, self.tail_size, self.cache_pages, self.cache_slots = request_slots, tail_size, cache_pages, cache_pages * 128
-        _require_kpool(
-            self.pool_size == 4 and self.tail_size >= 4 and self.cache_pages > 0
-            and request_slots > batch and self.cache_slots > batch,
-            "GLM-5.3-Flash Decode KPool requires valid pool geometry and spare request/cache slots",
-        )
-        dev = output_slots.device
-        self.history_offsets = torch.arange(-(pool_size - 1), 1, dtype=torch.int64, device=dev)
+    def _init_write_buffers(self, dev, *, batch: int, width: int, pool_size: int, cand_pools: int,
+                            request_slots: int, cache_slots: int) -> None:
+        self.batch, self.width, self.pool_size, self.cand_pools = batch, width, pool_size, cand_pools
+        self.request_slots, self.cache_slots = request_slots, cache_slots
         self._req_cand = torch.arange(batch + 1, device=dev, dtype=torch.int64)
-        self._cache_cand = torch.arange(batch + 1, device=dev, dtype=torch.int64)
-        self.vectorized_buffers = _alloc_vectorized_kpool_buffers(batch, 1, pool_size, 1, dev)
+        self._cache_cand = torch.arange(batch * cand_pools + 1, device=dev, dtype=torch.int64)
+        self.vectorized_buffers = _alloc_vectorized_kpool_buffers(batch, width, pool_size, cand_pools, dev)
         self._capture_cache_rows: torch.Tensor | None = None
-        self.refresh(pages, requests, positions, lengths, output_slots)
 
     def bind_capture_cache_rows(self):
         """Point every masked scatter lane at borrowed KPool pages during capture and warmup."""
@@ -963,6 +993,36 @@ class KPoolDecodeBinding:
     @property
     def roots(self):
         return tuple(self.vectorized_buffers)
+
+    def triton_args(self):
+        return tuple(self.vectorized_buffers)
+
+    def _commit_write_buffers(self, tail_rows, pool_rows, active, cache_raw, completed) -> None:
+        self._capture_cache_rows = cache_raw
+        vb = self.vectorized_buffers
+        vb.tail_rows.copy_(tail_rows)
+        vb.pool_rows.copy_(pool_rows)
+        vb.active.copy_(active)
+        vb.cache_rows.copy_(torch.where(completed, cache_raw, _safe_inactive_slot(cache_raw, completed, self._cache_cand)))
+        vb.completed.copy_(completed[:, None])
+
+
+class KPoolDecodeBinding(_KPoolWriteBindingBase):
+    """Maintain fixed-address vectorized KPool write metadata for a non-MTP Decode bucket (width=1, cand_pools=1)."""
+
+    def __init__(self, pages, requests, positions, lengths, output_slots, *, batch, pool_size, request_slots, tail_size, cache_pages):
+        self.tail_size, self.cache_pages = tail_size, cache_pages
+        cache_slots = cache_pages * 128
+        _require_kpool(
+            pool_size == 4 and tail_size >= 4 and cache_pages > 0
+            and request_slots > batch and cache_slots > batch,
+            "GLM-5.3-Flash Decode KPool requires valid pool geometry and spare request/cache slots",
+        )
+        dev = output_slots.device
+        self._init_write_buffers(dev, batch=batch, width=1, pool_size=pool_size, cand_pools=1,
+                                 request_slots=request_slots, cache_slots=cache_slots)
+        self.history_offsets = torch.arange(-(pool_size - 1), 1, dtype=torch.int64, device=dev)
+        self.refresh(pages, requests, positions, lengths, output_slots)
 
     def refresh(self, pages, requests, positions, lengths, output_slots):
         _require_kpool(
@@ -976,50 +1036,37 @@ class KPoolDecodeBinding:
         req_raw = requests.long()
         live = (req_raw >= 0) & (req_raw < self.request_slots) & (positions >= 0) & (positions < lengths) & (output_slots > 0)
         req_c = req_raw.clamp(0, self.request_slots - 1)
-        safe_req = torch.where(live, req_c, _safe_inactive_slot(req_c, live, self._req_cand))
-        ring_base = safe_req * self.tail_size
+        ring_base = torch.where(live, req_c, _safe_inactive_slot(req_c, live, self._req_cand)) * self.tail_size
         hist_off = (pos[:, None] + self.history_offsets) % self.tail_size
         pool = pos // 4
         page_col = (pool // 128) * 4
         token_page = pages.gather(1, page_col.clamp_max(pages.shape[1] - 1)[:, None]).squeeze(1).long()
         page = token_page // 4
         cache_raw = page.clamp(0, self.cache_pages - 1) * 128 + (pool % 128)
-        self._capture_cache_rows = cache_raw
         comp = live & ((pos % 4) == 3) & (page_col < pages.shape[1]) & (token_page >= 0) & (page < self.cache_pages)
-        vb = self.vectorized_buffers
-        vb.tail_rows.copy_(ring_base + hist_off[:, -1])
-        vb.pool_rows.copy_((ring_base[:, None] + hist_off).transpose(0, 1).reshape(-1))
-        vb.active.copy_(live[:, None])
-        vb.cache_rows.copy_(torch.where(comp, cache_raw, _safe_inactive_slot(cache_raw, comp, self._cache_cand)))
-        vb.completed.copy_(comp[:, None])
+        self._commit_write_buffers(
+            ring_base + hist_off[:, -1],
+            (ring_base[:, None] + hist_off).transpose(0, 1).reshape(-1),
+            live[:, None], cache_raw, comp,
+        )
 
 
-class KPoolVerifyBinding:
+class KPoolVerifyBinding(_KPoolWriteBindingBase):
     """Maintain fixed-address vectorized KPool write buffers for a Verify bucket."""
 
     def __init__(self, plan, output_slots, *, batch, width, pool_size, request_slots, cache_slots):
-        self.batch, self.width, self.pool_size, self.request_slots, self.cache_slots = batch, width, pool_size, request_slots, cache_slots
         cand_pools, dev = (width + pool_size - 1) // pool_size, output_slots.device
-        self.cand_pools = cand_pools
         _require_kpool(request_slots > batch and cache_slots > batch * cand_pools,
                        "GLM-5.3-Flash Verify KPool requires spare request and cache slots")
+        self._init_write_buffers(dev, batch=batch, width=width, pool_size=pool_size, cand_pools=cand_pools,
+                                 request_slots=request_slots, cache_slots=cache_slots)
         self.offsets = tuple(torch.arange(n, device=dev) for n in (width, cand_pools, pool_size))
-        self._req_cand = torch.arange(batch + 1, device=dev, dtype=torch.int64)
-        self._cache_cand = torch.arange(batch * cand_pools + 1, device=dev, dtype=torch.int64)
-        self.vectorized_buffers = _alloc_vectorized_kpool_buffers(batch, width, pool_size, cand_pools, dev)
-        self._capture_cache_rows: torch.Tensor | None = None
         self.refresh(plan, output_slots)
 
-    def bind_capture_cache_rows(self):
-        """Point every masked scatter lane at borrowed KPool pages during capture and warmup."""
-        if self._capture_cache_rows is not None:
-            self.vectorized_buffers.cache_rows.copy_(self._capture_cache_rows)
-
     def _validate_inputs(self, plan, output_slots):
-        count = self.cand_pools
         width = getattr(plan, "num_draft_tokens", None)
         _require_kpool(
-            isinstance(width, int) and width == self.width and plan.write_loc.shape == (self.batch, count)
+            isinstance(width, int) and width == self.width and plan.write_loc.shape == (self.batch, self.cand_pools)
             and output_slots.shape == (self.batch * self.width,),
             "GLM-5.3-Flash KPool write plan does not match Verify bucket",
         )
@@ -1029,14 +1076,6 @@ class KPoolVerifyBinding:
             and all(t.device == output_slots.device and t.dtype in (torch.int32, torch.int64) for t in (*vectors, plan.write_loc, output_slots)),
             "GLM-5.3-Flash KPool write plan has incompatible metadata tensors",
         )
-
-    @property
-    def roots(self):
-        return tuple(self.vectorized_buffers)
-
-    def triton_args(self):
-        v = self.vectorized_buffers
-        return (v.tail_rows, v.pool_rows, v.active, v.cache_rows, v.completed)
 
     def refresh(self, plan, output_slots):
         self._validate_inputs(plan, output_slots)
@@ -1055,14 +1094,17 @@ class KPoolVerifyBinding:
         closed = ((start + effective) // pool_size - start // pool_size).clamp(0, cand_pools)
         write_loc = plan.write_loc
         cache_raw = write_loc.long().clamp(0, self.cache_slots - 1).reshape(-1)
-        self._capture_cache_rows = cache_raw
         comp_flat = (active_1d[:, None] & (pool_off < closed[:, None]) & (write_loc >= 0) & (write_loc < self.cache_slots)).reshape(-1)
-        vb = self.vectorized_buffers
-        vb.tail_rows.copy_((safe_base[:, None] + tail_idx).reshape(-1))
-        vb.pool_rows.copy_((safe_base[:, None, None] + pool_idx).permute(1, 0, 2).reshape(-1))
-        vb.active.copy_(active_1d[:, None].expand(-1, width).reshape(batch * width, 1))
-        vb.cache_rows.copy_(torch.where(comp_flat, cache_raw, _safe_inactive_slot(cache_raw, comp_flat, self._cache_cand)))
-        vb.completed.copy_(comp_flat[:, None])
+        active_tok = (
+            active_1d[:, None].expand(-1, width)
+            if eff_n is None
+            else (active_1d[:, None] & (token_off[None, :] < effective[:, None]))
+        )
+        self._commit_write_buffers(
+            (safe_base[:, None] + tail_idx).reshape(-1),
+            (safe_base[:, None, None] + pool_idx).permute(1, 0, 2).reshape(-1),
+            active_tok.reshape(batch * width, 1), cache_raw, comp_flat,
+        )
 
 
 def _tree_reduce(items, op):
@@ -1118,22 +1160,6 @@ def _write_ops(capture):
     return partial(gather_glm53_flash_kpool_rows, capture), partial(update_glm53_flash_kpool_rows, capture)
 
 
-def _write_fp8_index_eager(index, scale, hadamard, rows, completed, pooled):
-    if scale is None or hadamard is None:
-        raise ValueError("FP8 KPool requires scales and Hadamard")
-    # Match post4 by running staged FP32 butterfly transforms, normalizing before rounding.
-    values = pooled.float()
-    for stride in (1, 2, 4, 8, 16, 32, 64):
-        left, right = values.reshape(len(pooled), -1, 2, stride).unbind(2)
-        values = torch.stack((left + right, left - right), dim=2).view_as(pooled)
-    values = (values * (128**-0.5)).bfloat16().float()
-    scales = values.abs().amax(-1, keepdim=True).clamp_min(1e-4) / 448.0
-    payload = (values / scales).clamp(-448, 448).to(FP8)
-    index = masked_write(index, rows, completed, payload)
-    scale = masked_write(scale.view(-1, 1), rows, completed, scales).view_as(scale)
-    return index, scale
-
-
 def _update_rows(table, rows, valid, values, *, previous=None):
     return table.index_copy_(0, rows, torch.where(valid, values, table.index_select(0, rows) if previous is None else previous))
 
@@ -1147,11 +1173,11 @@ def apply_glm53_flash_kpool_write(index, key, score, tail_key, tail_score, ape, 
     cols, index_shape = key.shape[-1], index.shape
     index, tail_key, tail_score = index.view(-1, cols), tail_key.view(-1, cols), tail_score.view(-1, cols)
     key_2d, score_2d = key.view(batch * width, cols), score.view(batch * width, cols)
-    if capture is not None and index.dtype == FP8:
+    if index.dtype == FP8:
         from bladert.graph.capture import UnsupportedNativeCapture
         from sgl_npu_mega.operators.ascendc.dsa_masked_scatter import try_kpool_write_fused
 
-        if not (index_scale is not None and hadamard is not None and pool_size == 4 and cols == 128
+        if not (capture is not None and index_scale is not None and hadamard is not None and pool_size == 4 and cols == 128
                 and ape.shape == (4, 128) and ape.dtype == torch.float32
                 and ape.is_contiguous() and index_scale.is_contiguous()):
             raise UnsupportedNativeCapture("FP8 KPool write inputs do not match fused kernel contract")
@@ -1168,10 +1194,6 @@ def apply_glm53_flash_kpool_write(index, key, score, tail_key, tail_score, ape, 
     tail_score = update(tail_score, vb.tail_rows, vb.active, score_2d)
     shape = (pool_size, batch * cand_pools, cols)
     keys, scores = gather(tail_key, vb.pool_rows).view(shape), gather(tail_score, vb.pool_rows).view(shape)
-    if index.dtype == FP8:
-        pooled = (keys.float() * (scores.float() + ape.float()[:, None]).softmax(0)).sum(0).bfloat16()
-        index, scale = _write_fp8_index_eager(index, index_scale, hadamard, vb.cache_rows, vb.completed, pooled)
-        return index.view(index_shape), scale
     pooled = _pool_glm53_flash_fp32_online(keys, scores, ape, capture=capture, ape_rows=ape_rows)
     return update(index, vb.cache_rows, vb.completed, pooled).view(index_shape)
 
@@ -1182,3 +1204,101 @@ def add_glm53_flash_indexer_capture_ops(operators):
 
     for name in ("aten::linear", "aten::matmul", "aten::mm", "aten::mm.dtype"):
         operators[name] = [Glm53FlashDraftIndexerQueryMatMul, *Glm53FlashDraftIndexerSmallMatMul, *operators[name]]
+
+
+UNSUPPORTED_DSA_HOST_FLAGS = (
+    "use_sliding_window_kv_pool", "is_hybrid_swa", "prefill_aware_swa", "ring_swa",
+    "dense_mla_dcp_target", "dsa_dcp_target",
+    "use_flash_mla", "use_paged_mtp", "use_quant_flash_attn", "use_flash_attn",
+)
+
+
+def is_stream_capturing() -> bool:
+    """Return whether the active NPU stream is currently capturing a graph."""
+    probe = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
+    return bool(probe is not None and probe())
+
+
+def host_dsa_flags_compatible(attn) -> bool:
+    """Return ``True`` when the host attention backend enables no unsupported DSA metadata branches."""
+    for flag in UNSUPPORTED_DSA_HOST_FLAGS:
+        if getattr(attn, flag, False):
+            return False
+    return True
+
+
+def parse_out_graph_args(args, kwargs):
+    """Parse positional/keyword ``init_forward_metadata_out_graph(forward_batch, in_capture=False)`` arguments."""
+    if len(args) == 1 and not kwargs:
+        return args[0], False
+    if len(args) == 2 and not kwargs:
+        return args[0], bool(args[1])
+    if len(args) == 1 and set(kwargs) == {"in_capture"}:
+        return args[0], bool(kwargs["in_capture"])
+    if not args and set(kwargs) <= {"forward_batch", "in_capture"} and "forward_batch" in kwargs:
+        return kwargs["forward_batch"], bool(kwargs.get("in_capture", False))
+    return None, True
+
+
+def validate_dsa_out_graph_md(full, fb, bs: int, *, add_width_to_max_len: bool, forbid_effective_n: bool, layout_cache):
+    """Validate each live batch. Only the layout, page capacity and pointer alias checks are reusable."""
+    md = getattr(full, "graph_metadata", None)
+    md = md.get(bs) if isinstance(md, dict) else None
+    plan = getattr(md, "kpool_write_plan", None)
+    req_to_token = getattr(getattr(full, "req_to_token_pool", None), "req_to_token", None)
+    host_req_to_token = getattr(full, "req_to_token", None)
+    if req_to_token is None:
+        req_to_token = host_req_to_token
+    elif host_req_to_token is not None and host_req_to_token is not req_to_token:
+        return None
+    page_size, ratio = getattr(full, "page_size", 0), getattr(full, "dsa_index_kpool", 0)
+    width = getattr(full, "speculative_num_draft_tokens", 0)
+    idx_page = getattr(getattr(full, "token_to_kv_pool", None), "index_page_size", 0)
+    fb_req, fb_seq, seq_cpu = getattr(fb, "req_pool_indices", None), getattr(fb, "seq_lens", None), getattr(fb, "seq_lens_cpu", None)
+    if (
+        md is None or plan is None or not getattr(full, "needs_cpu_seq_lens", True)
+        or not (isinstance(page_size, int) and page_size > 0 and ratio in (2, 4, 8, 16))
+        or not (isinstance(width, int) and 1 <= width <= 8 and getattr(plan, "num_draft_tokens", None) == width)
+        or not (isinstance(idx_page, int) and idx_page > 0)
+        or not isinstance(seq_cpu, torch.Tensor) or seq_cpu.device.type != "cpu" or seq_cpu.numel() < bs
+        or getattr(md, "cp_read_metadata", None) is not None or getattr(md, "cp_query_num_tokens", None) is not None
+        or (forbid_effective_n and getattr(plan, "effective_n_per_batch", None) is not None)
+        or getattr(plan, "pool_seqlens_per_q", None) is not None or getattr(plan, "seqlens_per_q", None) is not None
+        or getattr(plan, "pool_context_lens_per_req", None) is not None
+        or getattr(plan, "pool_schedule_metadata", None) is not None or getattr(plan, "pool_topk_v2_plan", None) is not None
+    ):
+        return None
+    bt, rpt, ppt = getattr(md, "block_tables", None), getattr(md, "real_page_table", None), getattr(md, "pool_page_table", None)
+    req_tensors = (
+        req_to_token, fb_req, fb_seq, bt, getattr(md, "seq_lens", None), getattr(md, "cache_lens_int32", None),
+        rpt, getattr(md, "pool_query_ends", None), getattr(md, "pool_key_lens", None), getattr(md, "pool_tail_lens", None),
+        ppt, getattr(plan, "req", None), getattr(plan, "write_start", None),
+        getattr(plan, "tail_logical_start", None), getattr(plan, "write_loc", None),
+    )
+    cached = layout_cache.get(bs)
+    if cached is not None and cached[0] == page_size and cached[1].check_many(req_tensors) == 1:
+        _, _, capacity, can_defer = cached
+    else:
+        if (
+            any(not isinstance(t, torch.Tensor) or t.device.type != "npu" for t in req_tensors)
+            or req_to_token.ndim != 2 or bt.ndim != 2 or rpt.ndim != 2 or ppt.ndim != 2
+        ):
+            return None
+        req_pages = (int(req_to_token.shape[1]) + page_size - 1) // page_size
+        capacity = min(int(bt.shape[1]), int(rpt.shape[1]), req_pages)
+        can_defer = (
+            fb_seq.data_ptr() not in (md.seq_lens.data_ptr(), md.cache_lens_int32.data_ptr(),
+                                      plan.write_start.data_ptr(), plan.tail_logical_start.data_ptr())
+            and fb_req.data_ptr() != plan.req.data_ptr()
+            and rpt.data_ptr() not in (bt.data_ptr(), ppt.data_ptr(), req_to_token.data_ptr())
+        )
+        # A miss may be a transient batch. Keep the admitted layout until the adapter is detached.
+        if cached is None and (guard := make_tensor_layout_guard(req_tensors)) is not None:
+            layout_cache[bs] = (page_size, guard, capacity, can_defer)
+    max_len = int(max(_host_prefix(seq_cpu, bs))) + (width if add_width_to_max_len else 0)
+    if max_len < 1:
+        return None
+    max_seq_pages = (max_len + page_size - 1) // page_size
+    if max_seq_pages <= 0 or max_seq_pages > capacity:
+        return None
+    return md, plan, req_to_token, fb_req, fb_seq, req_tensors, page_size, ratio, width, idx_page, max_seq_pages, can_defer

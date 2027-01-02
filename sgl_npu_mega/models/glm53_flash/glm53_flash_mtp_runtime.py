@@ -10,16 +10,19 @@ from types import SimpleNamespace
 import torch
 
 from sgl_npu_mega.integration.tensor_bind import copy_into
+from sgl_npu_mega.operators.ascendc._payload import make_tensor_layout_guard
 
 from .glm53_flash_bridge import (
     MAX_SERVING_BATCH_SIZE,
     ModelArgsGLM5_3Flash,
     use_flash_prepared_collectives,
 )
-from .glm53_flash_cache import _rows, _spec, _spec_matches, valid_padding
+from .glm53_flash_cache import (
+    _host_prefix, _rows, _spec, _spec_matches,
+    valid_padding,
+)
 from .glm53_flash_session import (
     _dist_rank,
-    _matches_view,
     _storage,
     _view,
     capture_draft_step,
@@ -28,7 +31,11 @@ from .glm53_flash_session import (
     capture_phase,
     clear_flash_runtime_caches,
     emit_capture_audit,
+    install_method_hook,
     npu_graph_ready,
+    npu_stream_id,
+    restore_method_hook,
+    safe_close_unit,
 )
 
 logger = logging.getLogger(__name__)
@@ -38,7 +45,12 @@ _LAZY_SYMBOLS = {
     "has_tp_peers": "sgl_npu_mega.integration.routing",
 }
 _METADATA_METHOD = "init_forward_metadata_out_graph"
-_MISSING = object()
+_DRAFT_MX_CACHE: dict[tuple, tuple] = {}
+
+
+def clear_draft_mx_cache() -> None:
+    """清空 Draft 共享 MXFP8/Cube-NZ 权重打包缓存，释放衍生显存。"""
+    _DRAFT_MX_CACHE.clear()
 
 
 class DraftMetadataTicket:
@@ -46,10 +58,8 @@ class DraftMetadataTicket:
 
     def __init__(self, runner, backend, attention_backend, batch):
         self.runner, self.backend, self.attention_backend = runner, backend, attention_backend
-        self._batch_id = id(batch)
-        self._selection, self._seed, self._rows = batch._npu_mk_draft_graph, batch.spec_info, batch.batch_size
-        self.deferred = False
-        self._pending = None
+        self._batch_id, self._selection, self._seed, self._rows = id(batch), batch._npu_mk_draft_graph, batch.spec_info, batch.batch_size
+        self.deferred, self._pending = False, None
 
     def belongs_to(self, runner, backend, attention_backend) -> bool:
         return self.runner is runner and self.backend is backend and self.attention_backend is attention_backend
@@ -64,9 +74,8 @@ class DraftMetadataTicket:
             self.deferred or self._pending is not None or self.runner is None or id(view) == self._batch_id
             or getattr(view, "_npu_mk_draft_graph", None) is not self._selection
             or getattr(view, "spec_info", None) is not self._seed
-            or type(rows) is not int or type(padding) is not int or not 0 <= padding < rows
-            or rows - padding != self._rows or rows != getattr(key, "size", key)
-            or vars(view).get("_npu_mk_draft_metadata") is not self
+            or not valid_padding(padding, rows if type(rows) is int else 0, self._rows)
+            or rows != getattr(key, "size", key) or vars(view).get("_npu_mk_draft_metadata") is not self
         ):
             return False
         del vars(view)["_npu_mk_draft_metadata"]
@@ -85,8 +94,7 @@ class DraftMetadataTicket:
             self.deferred = False
 
     def discard(self) -> None:
-        self._pending = None
-        self.deferred = False
+        self._pending, self.deferred = None, False
 
     def close(self) -> None:
         self._pending = self._selection = self._seed = self.runner = self.backend = self.attention_backend = None
@@ -97,24 +105,27 @@ class _DraftMetadataAdapter:
     """Wrap ``draft_attn_backend.init_forward_metadata_out_graph`` to defer work when MK owns the round."""
 
     def __init__(self, attention, original):
-        self.attention, self._previous, self.owner = attention, vars(attention).get(_METADATA_METHOD, _MISSING), None
+        self.attention, self.owner = attention, None
 
         @wraps(original)
         def init_forward_metadata_out_graph(*args, **kwargs):
-            if len(args) == 1 and not kwargs and type(args[0]) is SimpleNamespace:
-                ticket = vars(args[0]).get("_npu_mk_draft_metadata")
-                if isinstance(ticket, DraftMetadataTicket) and self._try_defer(ticket, original, args[0]):
-                    return None
+            if (
+                len(args) == 1 and not kwargs and type(args[0]) is SimpleNamespace
+                and isinstance(ticket := vars(args[0]).get("_npu_mk_draft_metadata"), DraftMetadataTicket)
+                and self._try_defer(ticket, original, args[0])
+            ):
+                return None
             return original(*args, **kwargs)
 
         self.wrapper = init_forward_metadata_out_graph
         self.wrapper._npu_mk_metadata_adapter = self
+        # 通过共享 install_method_hook 安装钩子并记录哨兵，确保 detach 恢复类方法时不覆写为非法对象。
+        self._previous = install_method_hook(attention, _METADATA_METHOD, self.wrapper)
 
     def _owns(self, runner, backend) -> bool:
         return (
             self.owner is not None and self.owner[0] is runner and self.owner[1] is backend
-            and getattr(runner, "backend", None) is backend
-            and getattr(runner, "draft_attn_backend", None) is self.attention
+            and getattr(runner, "backend", None) is backend and getattr(runner, "draft_attn_backend", None) is self.attention
             and getattr(self.attention, _METADATA_METHOD, None) is self.wrapper
         )
 
@@ -131,16 +142,14 @@ class _DraftMetadataAdapter:
         return (
             valid_padding(getattr(view, "num_padding", None), getattr(view, "batch_size", 0))
             and all(getattr(view, f, None) is not None for f in ("forward_mode", "positions", "seq_lens", "req_pool_indices", "out_cache_loc"))
-            and getattr(draft_runner, "canary_manager", _MISSING) is None
-            and not self.owner[3]()
-            and ticket.defer(original, view)
+            and getattr(draft_runner, "canary_manager", False) is None
+            and not self.owner[3]() and ticket.defer(original, view)
         )
 
     def detach(self, backend=None) -> None:
         if backend is not None and (self.owner is None or self.owner[1] is not backend):
             return
-        if vars(self.attention).get(_METADATA_METHOD, _MISSING) is self.wrapper:
-            delattr(self.attention, _METADATA_METHOD) if self._previous is _MISSING else setattr(self.attention, _METADATA_METHOD, self._previous)
+        restore_method_hook(self.attention, _METADATA_METHOD, self.wrapper, self._previous)
         self.owner = self.wrapper = None
 
 
@@ -163,26 +172,21 @@ class FlashDraftAdmission:
         self._prepared_batch = self._prepared_key = None
 
     def bind(self, runner, in_capture) -> None:
-        backend = getattr(runner, "backend", None)
-        attention = getattr(runner, "draft_attn_backend", None)
+        backend, attention = getattr(runner, "backend", None), getattr(runner, "draft_attn_backend", None)
         if self.npu_binding.draft_mode != "fused" or getattr(backend, "npu_binding", None) is not self.npu_binding:
             return
         prev = vars(runner).get("_npu_mk_metadata_backend")
-        adapter = _DRAFT_METADATA_ADAPTERS.get(id(backend))
-        if prev is backend and isinstance(adapter, _DraftMetadataAdapter) and adapter._owns(runner, backend):
+        if prev is backend and isinstance(ad := _DRAFT_METADATA_ADAPTERS.get(id(backend)), _DraftMetadataAdapter) and ad._owns(runner, backend):
             return
         if prev is not None:
             release_draft_metadata_adapter(prev)
-        original = getattr(attention, _METADATA_METHOD, None)
-        if not callable(original):
+        if not callable(original := getattr(attention, _METADATA_METHOD, None)):
             return
         adapter = getattr(original, "_npu_mk_metadata_adapter", None)
         if not isinstance(adapter, _DraftMetadataAdapter):
             adapter = _DraftMetadataAdapter(attention, original)
-            setattr(attention, _METADATA_METHOD, adapter.wrapper)
         elif adapter.owner is not None and (prev_backend := adapter.owner[1]) is not backend:
-            prev_runner = adapter.owner[0]
-            if prev_runner is not None and vars(prev_runner).get("_npu_mk_metadata_backend") is prev_backend:
+            if (prev_runner := adapter.owner[0]) is not None and vars(prev_runner).get("_npu_mk_metadata_backend") is prev_backend:
                 del prev_runner._npu_mk_metadata_backend
             if _DRAFT_METADATA_ADAPTERS.get(id(prev_backend)) is adapter:
                 _DRAFT_METADATA_ADAPTERS.pop(id(prev_backend), None)
@@ -306,40 +310,60 @@ def _prepare_glm53_flash_draft_collectives(worker, hidden, *, suffix_device=None
 class Glm53FlashDraftCarriedAttentionInputs:
     """Prepare per-step attention metadata for Draft Suffix using Draft Extend carried TopK seeds."""
 
-    def __init__(self, worker, native_attention, *, native_dsa_type=None, fixed_page_table_type=None):
+    def __init__(self, worker, native_attention, *, fixed_page_table_type=None):
         self.worker, self.native_attention = worker, native_attention
-        self.native_dsa_type, self.fixed_page_table_type = native_dsa_type, fixed_page_table_type
+        self.fixed_page_table_type = fixed_page_table_type
         self._static_query_lengths, self._fast_step_offsets = {}, {}
+        self._deferral_layout = None
         self._captured_backend = getattr(worker, "draft_attn_backend", None)
         steps = getattr(self._captured_backend, "speculative_num_steps", None)
         backends = getattr(self._captured_backend, "attn_backends", ())
         self._captured_steps = tuple(backends[:steps - 1]) if fixed_page_table_type and isinstance(steps, int) and steps >= 2 else ()
 
-    def supports_independent_staging(self, runner, batch, *, bucket_rows: int | None = None):
+    def supports_independent_staging(self, runner, batch, *, bucket_rows: int | None = None, check_seed=False):
         """Read-only check of the linear-chain DSA contract without building page tables or native metadata."""
-        worker = self.worker
-        attention = runner.draft_attn_backend
+        worker, attention = self.worker, runner.draft_attn_backend
         steps = getattr(attention, "speculative_num_steps", None)
         inner_steps = (steps - 1) if isinstance(steps, int) else 0
         query_rows = batch.batch_size if bucket_rows is None else bucket_rows
         if (
-            worker is not runner.eagle_worker or attention is not self._captured_backend
-            or attention is not worker.draft_attn_backend
+            worker is not runner.eagle_worker or attention is not self._captured_backend or attention is not worker.draft_attn_backend
             or worker.draft_runner.model.model.decoder.self_attn is not self.native_attention
-            or getattr(attention, "topk", None) != 1
-            or not isinstance(steps, int) or not _draft_worker_spec_ok(worker) or steps != worker.speculative_num_steps
-            or len(self._captured_steps) != inner_steps
-            or len(attention.attn_backends) < inner_steps
-            or any(step is not attention.attn_backends[i] or getattr(step, "speculative_step_id", None) != i
-                   or getattr(step, "dsa_dcp_target", False) for i, step in enumerate(self._captured_steps))
-            or not self.accepts(batch) or self.static_query_lengths(batch, rows=query_rows) is None
+            or getattr(attention, "topk", None) != 1 or not isinstance(steps, int) or not _draft_worker_spec_ok(worker)
+            or steps != worker.speculative_num_steps or len(self._captured_steps) != inner_steps or len(attention.attn_backends) < inner_steps
+            or any(s is not attention.attn_backends[i] or getattr(s, "speculative_step_id", None) != i or getattr(s, "dsa_dcp_target", False)
+                   for i, s in enumerate(self._captured_steps))
         ):
             return False
-        return self._fast_linear_decode_context(
-            batch, self._captured_steps, batch.batch_size, batch.positions.device,
-        ) is not None
+        rows, cache, matched = batch.batch_size, self._deferral_layout, False
+        if check_seed:
+            seed = batch.spec_info
+            tensors = (
+                getattr(seed, "topk_index", None), getattr(seed, "hidden_states", None),
+                batch.out_cache_loc, batch.positions, getattr(seed, "dsa_topk_indices", None),
+                getattr(batch, "req_pool_indices", None), getattr(batch, "seq_lens", None),
+            )
+            matched = bool(cache) and rows == cache[0] and steps == cache[1] and cache[2].check_layout(tensors)
+            if not matched and not _inputs_ready(worker, batch):
+                return False
+        if matched:
+            if not (worker.index_share_for_mtp_iteration and getattr(batch, "out_cache_loc_is_physical", False)
+                    and worker.seed_dsa_topk_from_draft_extend and not self.native_attention.should_run_indexer(tensors[4])):
+                return False
+        elif not self.accepts(batch):
+            return False
+        if self.static_query_lengths(batch, rows=query_rows) is None or self._fast_linear_decode_context(
+            batch, self._captured_steps, rows, batch.positions.device, validate_only=True, layout_checked=matched,
+        ) is None:
+            return False
+        if check_seed and cache is None and type(rows) is int and type(steps) is int and all(
+            type(t) is torch.Tensor and t.layout == torch.strided and not t.is_nested for t in tensors
+        ):
+            guard = make_tensor_layout_guard(tensors)
+            self._deferral_layout = (rows, steps, guard) if hasattr(guard, "check_layout") else False
+        return True
 
-    def _fast_linear_decode_context(self, batch, backends, rows, device):
+    def _fast_linear_decode_context(self, batch, backends, rows, device, *, validate_only=False, layout_checked=False):
         """Use live SGLang request rows without reading device indices back to the host."""
         mode = getattr(batch, "forward_mode", None)
         if (
@@ -356,12 +380,18 @@ class Glm53FlashDraftCarriedAttentionInputs:
         if req_to_token is None or not isinstance(page_size, int) or page_size <= 0 or any(b.req_to_token_pool is not pool or b.page_size != page_size for b in backends[1:]):
             return None
         req_pool_indices, seq_lens = getattr(batch, "req_pool_indices", None), getattr(batch, "seq_lens", None)
-        if any(
+        if not layout_checked and any(
             not isinstance(t, torch.Tensor) or t.shape != (rows,) or t.device != device
             or t.dtype not in (torch.int32, torch.int64)
             for t in (req_pool_indices, seq_lens)
         ):
             return None
+        # For a positive page size the strided page view is nonempty iff the 2-D table is nonempty.
+        if (
+            validate_only and type(req_to_token) is torch.Tensor and req_to_token.layout == torch.strided
+            and not req_to_token.is_nested and req_to_token.ndim == 2
+        ):
+            return True if all(req_to_token.shape) and req_to_token.device == device else None
         token_pages = req_to_token[:, ::page_size]
         if token_pages.ndim != 2 or not all(token_pages.shape) or token_pages.device != device:
             return None
@@ -404,27 +434,10 @@ class Glm53FlashDraftCarriedAttentionInputs:
         if not self.accepts(batch, capture=capture):
             return None
         worker, rows, device = self.worker, batch.batch_size, batch.positions.device
-        draft_backend = worker.draft_attn_backend
-        backends = draft_backend.attn_backends[:worker.speculative_num_steps - 1]
+        backends = worker.draft_attn_backend.attn_backends[:worker.speculative_num_steps - 1]
         if not backends or len(backends) != worker.speculative_num_steps - 1 or any(getattr(b, "dsa_dcp_target", False) for b in backends):
             return None
-        if (fast := self._fast_linear_decode_metadata(batch, backends, rows, device)) is not None:
-            return fast
-        draft_backend.init_forward_metadata(batch)
-        mode, seq_lens = getattr(batch, "forward_mode", None), getattr(batch, "seq_lens", None)
-        linear_decode = self.native_dsa_type is not None and mode is not None and mode.is_decode() and seq_lens is not None and seq_lens.shape == (rows,)
-        metadata = []
-        for backend in backends:
-            native = backend.forward_metadata
-            q_len = native.actual_seq_lengths_q
-            if q_len is None or (linear_decode and type(backend) is self.native_dsa_type and q_len.shape == (rows,) and q_len.dtype == torch.int32 and q_len.device == device):
-                q_len = self._get_or_create_query_lengths(rows, device)
-            kv_len = native.actual_seq_lengths_kv if native.actual_seq_lengths_kv is not None else (native.seq_lens_cpu_int if native.seq_lens_cpu_int is not None else native.seq_lens)
-            pages = native.block_tables
-            if pages is None or pages.ndim != 2 or pages.shape[0] != rows or not pages.shape[1] or pages.dtype != torch.int32 or pages.device != device or q_len.shape != (rows,) or kv_len is None or kv_len.shape != (rows,):
-                return None
-            metadata.append((pages, q_len.to(device=device, dtype=torch.int32), kv_len.to(device=device, dtype=torch.int32)))
-        return tuple(metadata)
+        return self._fast_linear_decode_metadata(batch, backends, rows, device)
 
 
 def _assemble_glm53_flash_draft_components(outer, pool, attn_backend, rows: int, *, steps=None, need_logits: bool = True):
@@ -447,13 +460,15 @@ def _assemble_glm53_flash_draft_components(outer, pool, attn_backend, rows: int,
     latent = validate_kv(pool, attention.layer_id)
     if latent.ndim != 4 or latent.shape[1] != attn_backend.page_size:
         raise ValueError("GLM-5.3-Flash Draft KV view must match the Native DSA page size")
+    from .glm53_flash_ops import effective_norm_bias
+
     packed = False
     if (1 <= rows <= 16 and (steps is None or 2 <= steps <= 7) and latent.dtype == torch.float8_e4m3fn
             and getattr(outer.lm_head, "tp_size", None) == 8
             and attention.num_local_heads == 8
             and attention.q_b_proj.weight.dtype == torch.float8_e4m3fn
-            and getattr(attention.q_a_layernorm, "bias", None) is None
-            and getattr(attention.kv_a_layernorm, "bias", None) is None):
+            and effective_norm_bias(attention.q_a_layernorm) is None
+            and effective_norm_bias(attention.kv_a_layernorm) is None):
         from sgl_npu_mega.operators.ascendc._payload import has_kernels
 
         packed = has_kernels("dual_branch_rms_mx_fp8_kv_scatter")
@@ -484,7 +499,7 @@ class _DraftSessionBase:
         self._reported_replay = False
 
     @classmethod
-    def _assemble_native_carried(cls, worker, batch, *, tuning_enabled: bool, need_logits: bool):
+    def _assemble_native_carried(cls, worker, batch, *, need_logits: bool):
         from sglang.srt.hardware_backend.npu.attention.ascend_dsa_backend import AscendDSAAttnBackend
 
         from .glm53_flash_cache import DraftCacheGuard
@@ -495,10 +510,11 @@ class _DraftSessionBase:
             steps=worker.speculative_num_steps, need_logits=need_logits,
         )
         decoder.small_ops = 1 <= batch.batch_size <= 16 and mla.tp8_fp8 and mla.latent.dtype == torch.float8_e4m3fn
+        # 4.6 真机 ABBA 实证：BS=1 (routes=8) 下 CANN 3-op 最快，BS>=4 (routes>=32) 走 mx_grouped_mlp 净省 +38.9us/4step (0-ULP)。
+        decoder.allow_fused_mlp = decoder.small_ops and batch.batch_size >= 4
         guard = DraftCacheGuard(dr.token_to_kv_pool, attention.layer_id, mla.latent)
         attn_inputs = Glm53FlashDraftCarriedAttentionInputs(
-            worker, attention, native_dsa_type=AscendDSAAttnBackend if tuning_enabled else None,
-            fixed_page_table_type=AscendDSAAttnBackend,
+            worker, attention, fixed_page_table_type=AscendDSAAttnBackend,
         )
         return attention, projections, mla, decoder, logits, embed, operators, guard, attn_inputs
 
@@ -508,12 +524,9 @@ class _DraftSessionBase:
         host_req = getattr(batch, "req_pool_indices_cpu", None)
         if host_req is None:
             return
-        if isinstance(host_req, torch.Tensor):
-            if host_req.device.type != "cpu":
-                return
-            vals = host_req[:rows].tolist()
-        else:
-            vals = list(host_req)[:rows]
+        if isinstance(host_req, torch.Tensor) and host_req.device.type != "cpu":
+            return
+        vals = _host_prefix(host_req, rows)
         if len(vals) < rows or any(int(idx) < 0 or int(idx) >= num_req_rows for idx in vals):
             raise IndexError(f"GLM-5.3-Flash Draft req_pool_indices_cpu out of bounds [0, {num_req_rows})")
 
@@ -521,6 +534,42 @@ class _DraftSessionBase:
         if (device := self.session.inputs[0].device).type == "npu":
             torch.npu.synchronize(device)
         self.session.close()
+
+
+def _weight_cache_key(weight):
+    """基于底层存储元数据构造稳定缓存键，避免每次 .detach() 新包装对象导致跨 BS 桶失配。"""
+    if isinstance(weight, torch.Tensor):
+        return (_storage(weight), weight.storage_offset(), weight.shape, weight.stride(), weight.dtype, weight.device)
+    dev = getattr(weight, "device", None)
+    return (id(weight), getattr(weight, "shape", None), dev if isinstance(dev, torch.device) else str(dev))
+
+
+def _draft_mx_weights(projection, logits, *, rows, steps, tp8_fp8):
+    """按底层权重存储与打包路径复用 Draft 前置投影与词表打包权重，避免多 BS 桶重复占用 NZ 显存。"""
+    if not (1 <= rows <= MAX_SERVING_BATCH_SIZE and 2 <= steps <= 7 and tp8_fp8 and logits.tp_size == 8
+            and logits.local_top1_offset is not None and logits.weight.shape == (19360, 4096)
+            and projection.weight.shape == (4096, 8192)
+            and projection.weight.device == logits.weight.device):
+        return None
+    from sgl_npu_mega.operators.ascendc.mx_ops import mx_linear_cube_available, pack_mx_linear_cube_weight
+
+    use_cube = bool(rows >= 2 and projection.weight.device.type == "npu" and mx_linear_cube_available(projection.weight.device))
+    cache_key = (_weight_cache_key(projection.weight), _weight_cache_key(logits.weight), use_cube)
+    if (cached := _DRAFT_MX_CACHE.get(cache_key)) is not None:
+        return cached[2]
+
+    if use_cube:
+        with torch._C._DisableTorchDispatch():
+            packed = (pack_mx_linear_cube_weight(projection.weight), pack_mx_linear_cube_weight(logits.weight))
+    else:
+        def pack(weight):
+            q, scale = torch.ops.npu.npu_dynamic_mx_quant(weight, dst_type=torch.float8_e4m3fn, scale_alg=1)
+            return q.t(), scale.transpose(0, 1)
+
+        packed = (pack(projection.weight), pack(logits.weight))
+    # 持有源权重视图引用直至 clear_draft_mx_cache()，确保缓存存活期间底层 storage 地址不会被 GC 复用。
+    _DRAFT_MX_CACHE[cache_key] = (projection.weight, logits.weight, packed)
+    return packed
 
 
 class Glm53FlashDraftSuffixSession(_DraftSessionBase):
@@ -532,10 +581,9 @@ class Glm53FlashDraftSuffixSession(_DraftSessionBase):
         self._token_buffers = self._allocate_tokens(outputs) if outputs else None
         self._token_index = 0
         self._stage_graph_disabled = False
-        self._fast_offset_scalars, self._stage_graphs, self._stage_warmup_sigs = {}, {}, {}
+        self._stage_graphs, self._stage_warmup_sigs = {}, {}
         self._stage_capture_count = self._full_bucket_capture_count = 0
-        self._fast_stage_cache = self._last_stage_graph = None
-        self._fast_stage_plan = self._i64_stage_graph = self._i64_slot_owner = None
+        self._fast_stage_cache = self._last_stage_graph = self._i64_slot_owner = None
 
     @classmethod
     def capture(cls, batch, steps, *, embed, projection, decoder_step, select_token, attention_inputs, borrowed, cache_writes, extra_native_ops=None, bind_seed=False):
@@ -554,15 +602,27 @@ class Glm53FlashDraftSuffixSession(_DraftSessionBase):
         return cls(session, steps, attention_inputs)
 
     @classmethod
-    def capture_native_carried(cls, worker, batch, projection, *, runner=None, tuning_enabled, p2p_top1=None):
+    def capture_native_carried(cls, worker, batch, projection, *, runner=None, p2p_top1=None):
         _, projections, mla, decoder, logits, embed, operators, guard, attn_inputs = cls._assemble_native_carried(
-            worker, batch, tuning_enabled=tuning_enabled, need_logits=True,
+            worker, batch, need_logits=True,
         )
+        prefix = projection
+        select = partial(logits.select, p2p_top1=p2p_top1) if p2p_top1 is not None else logits.select
+        packed = _draft_mx_weights(
+            projection, logits, rows=batch.batch_size, steps=worker.speculative_num_steps, tp8_fp8=mla.tp8_fp8,
+        )
+        constants = ()
+        if packed is not None:
+            prefix = partial(projection, mx_weight=packed[0])
+            select = partial(select, mx_weight=packed[1])
+            decoder.return_lm_mx = True
+            constants = tuple(t for entry in packed for t in entry if isinstance(t, torch.Tensor))
+            logger.info("[sgl_npu_mega] Draft MXFP8 prefix and vocabulary projections, BS%d MTP%d", batch.batch_size, worker.speculative_num_steps)
         unit = cls.capture(
-            batch, worker.speculative_num_steps, embed=embed, projection=projection, decoder_step=decoder,
-            select_token=partial(logits.select, p2p_top1=p2p_top1) if p2p_top1 is not None else logits.select,
-            attention_inputs=attn_inputs,
-            borrowed=(*embed.borrowed, *projection.borrowed, *projections.borrowed, *mla.borrowed, *decoder.borrowed, *logits.borrowed),
+            batch, worker.speculative_num_steps, embed=embed, projection=prefix, decoder_step=decoder,
+            select_token=select, attention_inputs=attn_inputs,
+            borrowed=(*embed.borrowed, *projection.borrowed, *projections.borrowed, *mla.borrowed,
+                      *decoder.borrowed, *logits.borrowed, *constants),
             cache_writes=mla.cache_writes, extra_native_ops=operators,
             bind_seed=_can_bind_draft_seed(worker, batch, runner=runner),
         )
@@ -633,14 +693,12 @@ class Glm53FlashDraftSuffixSession(_DraftSessionBase):
         if (carry_idx := len(targets) - 1) not in bound:
             targets[carry_idx].copy_(carry)
 
-    def _try_triton_stage(self, plan, *, raw_slots=None) -> bool:
+    def _try_triton_stage(self, plan) -> bool:
         """Unpack Draft session input slots at the model layer, invoke the pure-tensor Triton staging kernel, and stage tail inputs."""
         from sgl_npu_mega.operators.triton.metadata_refresh import try_triton_stage_draft_fast
 
         (rows, _, _, token_pages, page_size, req_pool_indices, seq_lens,
          offsets, tokens, hidden, out_cache_loc, carry, q_len, check_rows) = plan
-        if raw_slots is not None:
-            out_cache_loc = raw_slots
         inner_steps = self.steps - 1
         targets, bound = self.session.inputs, self.session.bound_inputs
         aliased = {idx for idx, _ in self.session.input_aliases}
@@ -663,47 +721,40 @@ class Glm53FlashDraftSuffixSession(_DraftSessionBase):
         return True
 
     def _stage_fast_eager(self, plan) -> bool:
+        """优先走融合 Triton 刷新（返回 True 表示核内已清零 padding 行），失败时无损回退 PyTorch eager 刷新（返回 False）。"""
         if self._try_triton_stage(plan):
             return True
-        from sglang.srt.speculative.eagle_utils import per_step_draft_out_cache_loc
-
-        rows, _, device, token_pages, page_size, req_pool_indices, seq_lens, offsets, tokens, hidden, out_cache_loc, carry, q_len, check_rows = plan
-        inner_steps, targets, bound = self.steps - 1, self.session.inputs, self.session.bound_inputs
-        self._stage_seed_and_tail(tokens, hidden, q_len, carry, inner_steps)
-        slots = per_step_draft_out_cache_loc(out_cache_loc, rows, 1, self.steps)
-        for s in range(inner_steps):
-            if (2 + s) not in bound:
-                slot_src = slots[s]
-                # Prevent INT64 write slots from truncating into valid positive slots when narrowed to INT32 (N6).
-                if slot_src.dtype == torch.int64 and targets[2 + s].dtype == torch.int32:
-                    slot_src = _clamp_i64_slots(slot_src)
-                targets[2 + s].copy_(slot_src)
-        if check_rows < rows:
-            # Trailing padding rows may carry negative indices; gather strictly for the first check_rows active rows and zero-fill the tail.
-            live_pages = torch.index_select(token_pages, 0, req_pool_indices[:check_rows]) // page_size
-            live_pages = live_pages if live_pages.dtype == torch.int32 else live_pages.to(torch.int32)
-            pages_src = torch.zeros((rows, token_pages.shape[1]), dtype=torch.int32, device=device)
-            if check_rows > 0:
-                pages_src[:check_rows].copy_(live_pages)
-        else:
-            pages_src = torch.index_select(token_pages, 0, req_pool_indices) // page_size
-            pages_src = pages_src if pages_src.dtype == torch.int32 else pages_src.to(torch.int32)
-        first_page_dst = targets[2 + inner_steps]
-        if (2 + inner_steps) not in bound:
-            first_page_dst.copy_(pages_src)
+        (rows, _, device, token_pages, page_size, req_pool_indices, seq_lens,
+         offsets, tokens, hidden, out_cache_loc, carry, q_len, check_rows) = plan
+        inner_steps = self.steps - 1
+        targets, bound = self.session.inputs, self.session.bound_inputs
         aliased = {idx for idx, _ in self.session.input_aliases}
-        for s in range(1, inner_steps):
-            if (p_idx := 2 + inner_steps + 3 * s) not in bound and p_idx not in aliased:
-                targets[p_idx].copy_(first_page_dst)
-        if (offset_tensors := self._fast_offset_scalars.get((offsets, device))) is None:
-            offset_tensors = self._fast_offset_scalars[(offsets, device)] = tuple(torch.tensor((off,), device=device, dtype=torch.int32) for off in offsets)
-        base_kv = seq_lens if seq_lens.dtype == torch.int32 else seq_lens.to(torch.int32)
+        num_req_rows = int(token_pages.shape[0])
+        req_i64 = req_pool_indices[:rows].to(torch.int64)
+        row_ok = (req_i64 >= 0) & (req_i64 < num_req_rows)
+        if check_rows < rows:
+            row_ok = row_ok & (torch.arange(rows, device=device) < check_rows)
+        safe_req = torch.where(row_ok, req_i64, 0)
+        live_pages = torch.index_select(token_pages, 0, safe_req) // int(page_size)
+        live_pages = live_pages if live_pages.dtype == torch.int32 else live_pages.to(torch.int32)
+        live_pages = torch.where(row_ok.unsqueeze(1), live_pages, 0)
+        slots_2d = out_cache_loc[:rows * self.steps].reshape(rows, self.steps)
+        base_kv = seq_lens[:rows] if seq_lens.dtype == torch.int32 else seq_lens[:rows].to(torch.int32)
         for s in range(inner_steps):
-            if (kv_idx := 2 + inner_steps + 3 * s + 2) not in bound:
-                torch.add(base_kv, offset_tensors[s], out=targets[kv_idx])
-                if check_rows < rows:
-                    targets[kv_idx][check_rows:].fill_(1)
-        return False
+            dst_slot = targets[2 + s]
+            src_slot = slots_2d[:, s]
+            if src_slot.dtype == torch.int64 and dst_slot.dtype == torch.int32:
+                src_slot = _clamp_i64_slots(src_slot).to(torch.int32)
+            else:
+                src_slot = torch.where(src_slot > 0, src_slot, 0).to(dst_slot.dtype)
+            dst_slot.copy_(torch.where(row_ok, src_slot, 0))
+            page_idx = 2 + inner_steps + 3 * s
+            if s == 0 or (page_idx not in aliased and page_idx not in bound):
+                targets[page_idx].copy_(live_pages)
+            kv_val = torch.where(row_ok, base_kv + int(offsets[s]), 1)
+            targets[2 + inner_steps + 3 * s + 2].copy_(kv_val)
+        self._stage_seed_and_tail(tokens, hidden, q_len, carry, inner_steps)
+        return True
 
     def _log_first_replay(self, rows: int) -> None:
         if not self._reported_replay:
@@ -715,7 +766,7 @@ class Glm53FlashDraftSuffixSession(_DraftSessionBase):
         if not npu_graph_ready(device):
             return None
         tensors = (token_pages, req_pool_indices, seq_lens, tokens, hidden, out_cache_loc, carry, q_len)
-        return (torch.npu.current_stream(device).npu_stream, rows, bucket_rows, check_rows, page_size, offsets, tuple((t.data_ptr(), t.shape, t.stride(), t.dtype) for t in tensors))
+        return (npu_stream_id(device), rows, bucket_rows, check_rows, page_size, offsets, tuple((t.data_ptr(), t.shape, t.stride(), t.dtype) for t in tensors))
 
     def _pin_i64_plan(self, plan):
         """Copy dynamic INT64 out_cache_loc into an MK-private static slot so staging graphs stay pinned without mutating host buffers."""
@@ -748,93 +799,52 @@ class Glm53FlashDraftSuffixSession(_DraftSessionBase):
         pos_buf = getattr(buffers, "positions", None) if buffers is not None else None
         if buffers is None or pos_buf is None or rows != bucket_rows or getattr(batch, "num_padding", 0) or req_to_token is None:
             return None
-        pairs = (
-            ("topk_index", tokens, 0), ("hidden_states", hidden, 1), ("dsa_seed_topk", carry, len(self.session.inputs) - 1),
-            ("seq_lens", seq_lens, None), ("req_pool_indices", req_pool_indices, None), ("out_cache_loc", out_cache_loc, None),
+        names = ("topk_index", "hidden_states", "dsa_seed_topk", "seq_lens", "req_pool_indices", "out_cache_loc")
+        vals = (tokens, hidden, carry, seq_lens, req_pool_indices, out_cache_loc)
+        cur_bufs = tuple(getattr(buffers, n, None) for n in names)
+        if any(b is None for b in cur_bufs):
+            return None
+        loc_buf = cur_bufs[-1]
+        i64_owner = (
+            out_cache_loc
+            if (self._i64_slot_owner is not None and out_cache_loc is self._i64_slot_owner
+                and loc_buf.dtype == torch.int32 and loc_buf.ndim == 1 and loc_buf.is_contiguous()
+                and loc_buf.storage_offset() == 0 and loc_buf.shape[0] >= out_cache_loc.shape[0])
+            else None
         )
-        bound, buf_specs = self.session.bound_inputs, []
-        i64_owner = None
-        for name, val, b_idx in pairs:
-            buf = getattr(buffers, name, None)
-            if buf is None:
-                return None
-            is_private_i64 = (
-                name == "out_cache_loc"
-                and self._i64_slot_owner is not None
-                and val is self._i64_slot_owner
-                and buf.dtype == torch.int32
-                and buf.ndim == 1
-                and buf.is_contiguous()
-                and buf.storage_offset() == 0
-                and buf.shape[0] >= val.shape[0]
-            )
-            if is_private_i64:
-                i64_owner = val
-            elif val.data_ptr() != buf.data_ptr():
-                return None
-            ustor = buf.untyped_storage()
-            s_base, s_end = ustor.data_ptr(), ustor.data_ptr() + ustor.nbytes()
-            b_stor = ustor._cdata if (b_idx is not None and b_idx in bound) else None
-            b_spec, v_spec = _spec(buf), _spec(val)
-            same_layout = (
-                False
-                if is_private_i64
-                else (
-                    buf.numel() == rows and buf.device == device and _spec_matches(buf.view(-1), v_spec)
-                    if (name == "topk_index" and type(buf) is torch.Tensor and buf.ndim > 1 and buf.is_contiguous())
-                    else b_spec[1:] == v_spec[1:]
-                )
-            )
-            buf_specs.append((name, buf, b_spec, v_spec, b_stor, s_base, s_end, same_layout))
-        p_ustor = pos_buf.untyped_storage()
-        pos_spec = (pos_buf, _spec(pos_buf), p_ustor.data_ptr(), p_ustor.data_ptr() + p_ustor.nbytes())
-        self._fast_stage_plan, self._i64_stage_graph = plan, None
+        if any(v.data_ptr() != b.data_ptr() for v, b in zip(vals[:5], cur_bufs[:5])) or (i64_owner is None and out_cache_loc.data_ptr() != loc_buf.data_ptr()):
+            return None
+        static_tensors = (pos_buf, req_to_token, q_len, *cur_bufs, i64_owner)
+        fixed_guard = make_tensor_layout_guard(static_tensors)
+        topk = cur_bufs[0]
+        if not hasattr(fixed_guard, "check_bound") or type(topk) is not torch.Tensor or not topk.ndim or topk.shape[0] < rows:
+            return None
+        topk_view = topk[:rows]
+        if not topk_view.is_contiguous() or topk_view.numel() != rows or not _spec_matches(topk_view.view(-1), _spec(tokens)):
+            return None
+        live_targets = (topk_view, hidden, carry, seq_lens, req_pool_indices) + (() if i64_owner is not None else (out_cache_loc,))
+        live_guard = make_tensor_layout_guard(live_targets)
+        if not hasattr(live_guard, "check_staged"):
+            return None
+        loc_s = loc_buf.untyped_storage()
+        loc_range = (loc_s.data_ptr(), loc_s.data_ptr() + loc_s.nbytes())
         return (
-            graph, stream_id, device, rows, page_size, offsets, pool, req_to_token, _spec(req_to_token),
-            backends, buffers, tuple(buf_specs), pos_spec, q_len, _spec(q_len), _storage(q_len), i64_owner,
+            graph, stream_id, device, rows, page_size, offsets, pool, req_to_token.shape[0],
+            backends, buffers, pos_buf, q_len, i64_owner, loc_range, static_tensors, fixed_guard, live_guard,
         )
-
-    def _replay_merged_i64_stage(self, raw: torch.Tensor, rows: int) -> bool:
-        """Universal across batch sizes: use a private static INT64 staging slot and merged NPUGraph for Triton refresh."""
-        plan, expect_n = self._fast_stage_plan, rows * self.steps
-        if plan is None or raw.dtype != torch.int64 or raw.shape != (expect_n,) or not raw.is_contiguous():
-            return False
-        if self._i64_stage_graph is None:
-            owner = raw.clone()
-            if not self._try_triton_stage(plan, raw_slots=owner):
-                return False
-            self._i64_stage_graph = (_view(owner), owner, None)
-            return True
-        signature, owner, graph = self._i64_stage_graph
-        if not _matches_view(owner, signature):
-            return self._try_triton_stage(plan, raw_slots=raw)
-        owner.copy_(raw)
-        if graph is None:
-            def record():
-                if not self._try_triton_stage(plan, raw_slots=owner):
-                    raise NotImplementedError("Draft merged INT64 slot refresh unsupported")
-
-            if (graph := capture_npu_graph(record, tag="Draft merged i64 staging")) is None:
-                self._fast_stage_plan = self._i64_stage_graph = None
-                return self._try_triton_stage(plan, raw_slots=owner)
-            self._i64_stage_graph = (signature, owner, graph)
-        else:
-            graph.replay()
-        return True
 
     def try_fast_stage_replay(self, runner, batch, *, indexer_checked: bool = False, live_rows: int | None = None) -> bool:
-        """O(1) pointer/storage/stream validation to replay the cached staging NPUGraph directly."""
+        """O(1) C++ layout-guard validation to replay the cached staging NPUGraph directly."""
         if (cache := self._fast_stage_cache) is None or self._stage_graph_disabled:
             return False
         (
-            graph, stream_id, device, rows, page_size, offsets, pool, cached_rt,
-            rt_spec, backends, buffers, buf_specs, pos_spec, cached_q_len, q_spec, q_stor, i64_owner,
+            graph, stream_id, device, rows, page_size, offsets, pool, req_rows,
+            backends, buffers, pos_buf, cached_q_len, i64_owner, loc_range, static_refs, fixed_guard, live_guard,
         ) = cache
         if live_rows is not None and int(live_rows) != rows:
             return False
         capturing = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
         mode, positions = getattr(batch, "forward_mode", None), getattr(batch, "positions", None)
-        pos_buf, pos_b_spec, pos_sbase, pos_send = pos_spec
         attn_in = self.attention_inputs
         worker = attn_in.worker
         cur_backends = worker.draft_attn_backend.attn_backends
@@ -843,134 +853,104 @@ class Glm53FlashDraftSuffixSession(_DraftSessionBase):
             or getattr(batch, "batch_size", 0) != rows or getattr(batch, "num_padding", 0)
             or not getattr(batch, "out_cache_loc_is_physical", False) or getattr(runner, "buffers", None) is not buffers
             or getattr(batch, "attn_cp_metadata", None) is not None or mode is None or not mode.is_decode()
-            or not isinstance(positions, torch.Tensor) or torch.npu.current_stream(device).npu_stream != stream_id
-            or positions.device != device or positions.shape != (rows,) or positions.dtype != pos_b_spec[4]
-            or getattr(buffers, "positions", None) is not pos_buf or not _spec_matches(pos_buf, pos_b_spec)
+            or not isinstance(positions, torch.Tensor) or npu_stream_id(device) != stream_id
+            or positions.device != device or positions.shape != (rows,) or positions.dtype != pos_buf.dtype
             or worker.speculative_num_steps != self.steps
             or not worker.index_share_for_mtp_iteration or not worker.seed_dsa_topk_from_draft_extend
             or len(cur_backends) < len(backends) or len(backends) != self.steps - 1
         ):
             return False
-        if positions is not pos_buf:
-            pos_ptr = positions.data_ptr()
-            if (pos_ptr == pos_b_spec[1] and (positions.storage_offset() != pos_b_spec[6] or positions.stride() != pos_b_spec[3])) or (pos_ptr != pos_b_spec[1] and pos_sbase <= pos_ptr < pos_send):
-                return False
-        if any(
-            cur_b is not exp_b or getattr(cur_b, "req_to_token_pool", None) is not pool
-            or getattr(cur_b, "page_size", None) != page_size or getattr(cur_b, "speculative_step_id", None) != off - 1
-            or any(getattr(cur_b, flag, False) for flag in ("dsa_dcp_target", "dense_mla_dcp_target", "use_quant_flash_attn", "is_hybrid_swa"))
-            for cur_b, exp_b, off in zip(cur_backends, backends, offsets)
+        if positions is not pos_buf and (
+            positions.data_ptr() == pos_buf.data_ptr()
+            and (positions.storage_offset() != pos_buf.storage_offset() or positions.stride() != pos_buf.stride())
         ):
             return False
-        req_to_token, q_len = getattr(pool, "req_to_token", None), attn_in._static_query_lengths.get((rows, device))
+        for i_b, exp_b in enumerate(backends):
+            cur_b = cur_backends[i_b]
+            if (
+                cur_b is not exp_b or getattr(cur_b, "req_to_token_pool", None) is not pool
+                or getattr(cur_b, "page_size", None) != page_size
+                or getattr(cur_b, "speculative_step_id", None) != offsets[i_b] - 1
+                or getattr(cur_b, "dsa_dcp_target", False) or getattr(cur_b, "dense_mla_dcp_target", False)
+                or getattr(cur_b, "use_quant_flash_attn", False) or getattr(cur_b, "is_hybrid_swa", False)
+            ):
+                return False
+        q_len = attn_in._static_query_lengths.get((rows, device))
         seed = getattr(batch, "spec_info", None)
         carry = getattr(seed, "dsa_topk_indices", None)
-        if (
-            req_to_token is not cached_rt or not _spec_matches(req_to_token, rt_spec)
-            or q_len is not cached_q_len or not _spec_matches(q_len, q_spec) or _storage(q_len) != q_stor
-            or carry is None or (not indexer_checked and attn_in.native_attention.should_run_indexer(carry))
-        ):
+        if q_len is not cached_q_len or carry is None or (not indexer_checked and attn_in.native_attention.should_run_indexer(carry)):
             return False
-        live_vals = (
-            getattr(seed, "topk_index", None), getattr(seed, "hidden_states", None), carry,
-            getattr(batch, "seq_lens", None), getattr(batch, "req_pool_indices", None), getattr(batch, "out_cache_loc", None),
+        cur_bufs = (
+            getattr(buffers, "topk_index", None), getattr(buffers, "hidden_states", None),
+            getattr(buffers, "dsa_seed_topk", None), getattr(buffers, "seq_lens", None),
+            getattr(buffers, "req_pool_indices", None), getattr(buffers, "out_cache_loc", None),
         )
-        i64_cache_loc_sanitize = None
-        i64_copy_src = None
-        for (name, cached_buf, b_spec, v_spec, b_stor, s_base, s_end, same_layout), live in zip(buf_specs, live_vals):
-            buf = getattr(buffers, name, None)
-            if buf is not cached_buf or not _spec_matches(buf, b_spec) or not isinstance(live, torch.Tensor) or (b_stor is not None and _storage(buf) != b_stor):
-                return False
-            if name == "out_cache_loc" and i64_owner is not None:
-                if (
-                    not _spec_matches(i64_owner, v_spec)
-                    or live.device != device or live.dtype != torch.int64
-                    or live.shape != v_spec[2] or not live.is_contiguous()
-                ):
-                    return False
-                if live is not i64_owner:
-                    ptr = live.data_ptr()
-                    if s_base <= ptr < s_end:
-                        return False
-                    if ptr == v_spec[1] and not _spec_matches(live, v_spec):
-                        return False
-                    i64_copy_src = live
-                continue
-            if live is buf and same_layout and live.device == device:
-                continue
-            if name == "topk_index":
-                if live.shape[1:] != cached_buf.shape[1:]:
-                    return False
-                if live.ndim > 1:
-                    if not live.is_contiguous() or live.numel() != rows:
-                        return False
-                    live = live.reshape(-1)
-            ptr = live.data_ptr()
-            if ptr == v_spec[1]:
-                if not _spec_matches(live, v_spec) or (b_stor is not None and _storage(live) != b_stor):
-                    return False
-            else:
-                if live.device != device or live.shape != v_spec[2] or s_base <= ptr < s_end:
-                    return False
-                if live.dtype != v_spec[4]:
-                    if not (name == "out_cache_loc" and live.dtype == torch.int64 and v_spec[4] == torch.int32
-                            and cached_buf.ndim == 1 and live.is_contiguous() and cached_buf.is_contiguous() and b_spec[6] == 0):
-                        return False
-                    i64_cache_loc_sanitize = (cached_buf, live)
-        check_rows = rows if live_rows is None else min(rows, int(live_rows))
-        self._validate_host_req_indices(batch, check_rows, int(rt_spec[2][0]))
-        if i64_copy_src is not None:
-            i64_owner.copy_(i64_copy_src)
-        elif i64_cache_loc_sanitize is not None:
-            if self._replay_merged_i64_stage(i64_cache_loc_sanitize[1], rows):
-                return True
-            # Fall back to private staging instead of mutating host runner.buffers.out_cache_loc before TP admission.
+        current = (
+            getattr(buffers, "positions", None), getattr(pool, "req_to_token", None), q_len,
+            *cur_bufs, self._i64_slot_owner if i64_owner is not None else None,
+        )
+        if fixed_guard.check_bound(current, static_refs) != 1:
             return False
+        live_5 = (
+            getattr(seed, "topk_index", None), getattr(seed, "hidden_states", None), carry,
+            getattr(batch, "seq_lens", None), getattr(batch, "req_pool_indices", None),
+        )
+        live_loc = getattr(batch, "out_cache_loc", None)
+        if i64_owner is None:
+            if not live_guard.check_staged((*live_5, live_loc), cur_bufs):
+                return False
+        else:
+            if (
+                not live_guard.check_staged(live_5, cur_bufs[:5])
+                or not isinstance(live_loc, torch.Tensor) or live_loc.device != device
+                or live_loc.dtype != torch.int64 or live_loc.shape != i64_owner.shape or not live_loc.is_contiguous()
+                or (live_loc is not i64_owner and loc_range[0] <= live_loc.data_ptr() < loc_range[1])
+            ):
+                return False
+        self._validate_host_req_indices(batch, rows, int(req_rows))
+        if i64_owner is not None and live_loc is not i64_owner:
+            i64_owner.copy_(live_loc)
         graph.replay()
         return True
 
     def _stage_fast(self, plan) -> bool:
         self._last_stage_graph = None
-        if not self._stage_graph_disabled and (sig := self._stage_signature(plan)) is not None:
-            if (entry := self._stage_graphs.get(sig)) is not None:
-                # Refresh LRU position without ever permanently disabling staging on dynamic raw_bs mixes.
-                self._stage_graphs[sig] = self._stage_graphs.pop(sig)
-                graph, triton_zeroed = entry
-                graph.replay()
+        if self._stage_graph_disabled or (sig := self._stage_signature(plan)) is None:
+            return self._stage_fast_eager(plan)
+        if (entry := self._stage_graphs.get(sig)) is not None:
+            self._stage_graphs[sig] = self._stage_graphs.pop(sig)
+            graph, triton_zeroed = entry
+            graph.replay()
+            self._last_stage_graph = (graph, sig[0])
+            return triton_zeroed
+        is_full_bucket = sig[2] == sig[3]
+        can_capture = self._stage_capture_count < 16 or (is_full_bucket and self._full_bucket_capture_count < 4)
+        if sig in self._stage_warmup_sigs and can_capture:
+            ok = [False]
+            def _run():
+                ok[0] = bool(self._stage_fast_eager(plan))
+            graph = capture_npu_graph(_run, tag="Draft suffix staging")
+            if graph is not None:
+                if self._stage_capture_count < 16:
+                    self._stage_capture_count += 1
+                else:
+                    self._full_bucket_capture_count += 1
+                if len(self._stage_graphs) >= 8:
+                    self._stage_graphs.pop(next(iter(self._stage_graphs)))
+                self._stage_graphs[sig] = (graph, ok[0])
                 self._last_stage_graph = (graph, sig[0])
-                return triton_zeroed
-            full_bucket = len(sig) >= 4 and sig[1] == sig[2] == sig[3]
-            can_capture = (
-                self._full_bucket_capture_count < 4
-                if full_bucket
-                else self._stage_capture_count < 16
-            )
-            if sig in self._stage_warmup_sigs and can_capture:
-                used_triton = [False]
-
-                def _record_stage():
-                    used_triton[0] = self._stage_fast_eager(plan)
-
-                graph = capture_npu_graph(_record_stage, tag="Draft suffix staging")
-                if graph is not None:
-                    if full_bucket:
-                        self._full_bucket_capture_count += 1
-                    else:
-                        self._stage_capture_count += 1
-                    if len(self._stage_graphs) >= 8:
-                        self._stage_graphs.pop(next(iter(self._stage_graphs)))
-                    self._stage_graphs[sig] = (graph, used_triton[0])
-                    self._last_stage_graph = (graph, sig[0])
-                    return used_triton[0]
-                self._stage_graphs.clear(); self._stage_warmup_sigs.clear(); self._fast_stage_cache = self._last_stage_graph = None; self._stage_graph_disabled = True
-            else:
-                triton_zeroed = self._stage_fast_eager(plan)
-                if can_capture:
-                    if len(self._stage_warmup_sigs) >= 16:
-                        self._stage_warmup_sigs.pop(next(iter(self._stage_warmup_sigs)))
-                    self._stage_warmup_sigs[sig] = None
-                return triton_zeroed
-        return self._stage_fast_eager(plan)
+                return ok[0]
+            self._stage_graphs.clear()
+            self._stage_warmup_sigs.clear()
+            self._fast_stage_cache = self._last_stage_graph = None
+            self._stage_graph_disabled = True
+            return self._stage_fast_eager(plan)
+        triton_zeroed = self._stage_fast_eager(plan)
+        if can_capture:
+            if len(self._stage_warmup_sigs) >= 16:
+                self._stage_warmup_sigs.pop(next(iter(self._stage_warmup_sigs)))
+            self._stage_warmup_sigs[sig] = None
+        return bool(triton_zeroed)
 
     @staticmethod
     def _allocate_tokens(result):
@@ -1001,13 +981,10 @@ class Glm53FlashDraftSuffixSession(_DraftSessionBase):
         try:
             super().close()
         finally:
-            self._fast_offset_scalars.clear()
             self._stage_graphs.clear()
             self._stage_warmup_sigs.clear()
             self._stage_capture_count = self._full_bucket_capture_count = 0
-            self._fast_stage_cache = self._last_stage_graph = None
-            self._fast_stage_plan = self._i64_stage_graph = self._i64_slot_owner = None
-            self._token_buffers = None
+            self._fast_stage_cache = self._last_stage_graph = self._i64_slot_owner = self._token_buffers = None
 
 
 class Glm53FlashDraftStepSession(_DraftSessionBase):
@@ -1036,10 +1013,10 @@ class Glm53FlashDraftStepSession(_DraftSessionBase):
         return cls(session, steps, attention_inputs)
 
     @classmethod
-    def capture_native_carried(cls, worker, batch, projection, *, runner=None, tuning_enabled):
+    def capture_native_carried(cls, worker, batch, projection, *, runner=None):
         del runner
         _, projections, mla, decoder, _, embed, operators, guard, attn_inputs = cls._assemble_native_carried(
-            worker, batch, tuning_enabled=tuning_enabled, need_logits=False,
+            worker, batch, need_logits=False,
         )
         unit = cls.capture(
             batch, worker.speculative_num_steps, embed=embed, projection=projection, decoder_step=decoder,
@@ -1066,50 +1043,34 @@ class Glm53FlashDraftStepSession(_DraftSessionBase):
         if not 1 <= raw_bs <= self.bucket_rows:
             raise ValueError(f"GLM-5.3-Flash stepwise Draft batch {raw_bs} exceeds bucket {self.bucket_rows}")
         backends = getattr(getattr(self.attention_inputs.worker, "draft_attn_backend", None), "attn_backends", ())
-        if not backends:
-            raise RuntimeError("GLM-5.3-Flash stepwise Draft requires a draft attention backend")
-        first = backends[0]
-        if getattr(first, "dsa_dcp_target", False):
-            raise RuntimeError("GLM-5.3-Flash stepwise Draft does not support DCP attention")
-        pool, page_size = getattr(first, "req_to_token_pool", None), getattr(first, "page_size", None)
-        req_to_token = getattr(pool, "req_to_token", None)
-        if req_to_token is None or not isinstance(page_size, int) or page_size <= 0:
-            raise RuntimeError("GLM-5.3-Flash stepwise Draft requires a paged request-to-token table")
-
+        first = backends[0] if backends else None
+        page_size = getattr(first, "page_size", None)
+        req_to_token = getattr(getattr(first, "req_to_token_pool", None), "req_to_token", None)
+        if first is None or getattr(first, "dsa_dcp_target", False) or req_to_token is None or not isinstance(page_size, int) or page_size <= 0:
+            raise RuntimeError("GLM-5.3-Flash stepwise Draft requires a paged local draft attention backend")
         dst_tokens, dst_hidden, dst_slots, dst_pages, dst_q_len, dst_kv, dst_carry = self.session.inputs
         device = dst_tokens.device
         token_pages = req_to_token[:, ::page_size]
         if token_pages.ndim != 2 or token_pages.shape[1] != dst_pages.shape[1] or token_pages.device != device:
             raise RuntimeError("GLM-5.3-Flash stepwise Draft page table layout changed after capture")
         self._validate_host_req_indices(batch, raw_bs, int(token_pages.shape[0]))
-
         q_len = self.attention_inputs._get_or_create_query_lengths(self.bucket_rows, device)
         self.session.verify_bound(4, q_len)
         if 4 not in self.session.bound_inputs:
             dst_q_len.copy_(q_len)
 
-        def require_t(tensor, name, *, ndim: int | None = None, cols: int | None = None, dtype=None):
-            if (
-                not isinstance(tensor, torch.Tensor) or tensor.device != device
-                or (ndim is not None and tensor.ndim != ndim)
-                or tensor.shape[0] < raw_bs
-                or (cols is not None and tensor.shape[1] != cols)
-                or (dtype is not None and tensor.dtype != dtype)
-            ):
-                raise ValueError(f"GLM-5.3-Flash stepwise Draft {name} does not match captured contract")
-            return tensor
+        def req_t(tensor, name, *, ndim=None, cols=None, dtype=None):
+            if (not isinstance(tensor, torch.Tensor) or tensor.device != device or (ndim is not None and tensor.ndim != ndim)
+                    or tensor.shape[0] < raw_bs or (cols is not None and tensor.shape[1] != cols) or (dtype is not None and tensor.dtype != dtype)):
+                raise ValueError(f"GLM-5.3-Flash stepwise Draft {name} mismatch")
+            return tensor[:raw_bs]
 
         seed = batch.spec_info
         live_ids = getattr(batch, "input_ids", None)
-        if live_ids is None:
-            if not capture:
-                raise ValueError("GLM-5.3-Flash stepwise Draft requires live input_ids")
+        if live_ids is None and capture:
             live_ids = seed.topk_index.reshape(-1)
-        dst_tokens[:raw_bs].copy_(require_t(live_ids, "input_ids", ndim=1)[:raw_bs])
-        dst_hidden[:raw_bs].copy_(
-            require_t(getattr(seed, "hidden_states", None), "hidden_states", ndim=2, cols=dst_hidden.shape[1], dtype=dst_hidden.dtype)[:raw_bs]
-        )
-
+        dst_tokens[:raw_bs].copy_(req_t(live_ids, "input_ids", ndim=1))
+        dst_hidden[:raw_bs].copy_(req_t(getattr(seed, "hidden_states", None), "hidden_states", ndim=2, cols=dst_hidden.shape[1], dtype=dst_hidden.dtype))
         live_slots = batch.out_cache_loc
         if not isinstance(live_slots, torch.Tensor) or live_slots.device != device:
             raise ValueError("GLM-5.3-Flash stepwise Draft requires device out_cache_loc")
@@ -1122,22 +1083,15 @@ class Glm53FlashDraftStepSession(_DraftSessionBase):
         else:
             raise ValueError(f"GLM-5.3-Flash stepwise Draft unexpected out_cache_loc shape {tuple(live_slots.shape)}")
         dst_slots[:raw_bs].copy_(_clamp_i64_slots(slot_src) if slot_src.dtype == torch.int64 and dst_slots.dtype == torch.int32 else slot_src)
-
-        req_idx = require_t(batch.req_pool_indices, "req_pool_indices")
-        live_pages = torch.index_select(token_pages, 0, req_idx[:raw_bs].long()) // page_size
+        live_pages = torch.index_select(token_pages, 0, req_t(batch.req_pool_indices, "req_pool_indices").long()) // page_size
         dst_pages[:raw_bs].copy_(live_pages if live_pages.dtype == torch.int32 else live_pages.to(torch.int32))
-
         base_src, off_val = (batch.seq_lens, step_offset) if step_offset is not None else (batch.positions, 1)
-        base_vec = require_t(base_src, "seq_lens" if step_offset is not None else "positions")[:raw_bs]
+        base_vec = req_t(base_src, "seq_lens" if step_offset is not None else "positions")
         base_vec = base_vec if base_vec.dtype == torch.int32 else base_vec.to(torch.int32)
         if (offset_t := self._offset_scalars.get((off_val, device))) is None:
             offset_t = self._offset_scalars[(off_val, device)] = torch.tensor((off_val,), device=device, dtype=torch.int32)
         torch.add(base_vec, offset_t, out=dst_kv[:raw_bs])
-
-        dst_carry[:raw_bs].copy_(
-            require_t(getattr(seed, "dsa_topk_indices", None), "dsa_topk_indices", ndim=2, cols=dst_carry.shape[1], dtype=dst_carry.dtype)[:raw_bs]
-        )
-
+        dst_carry[:raw_bs].copy_(req_t(getattr(seed, "dsa_topk_indices", None), "dsa_topk_indices", ndim=2, cols=dst_carry.shape[1], dtype=dst_carry.dtype))
         if raw_bs < self.bucket_rows:
             for dst in (dst_tokens, dst_hidden, dst_slots, dst_pages):
                 dst[raw_bs:].zero_()
@@ -1193,63 +1147,43 @@ def _clamp_i64_slots(src_i64: torch.Tensor) -> torch.Tensor:
 def _host_staged_tensor(src, buf, size: int, *, live_size: int | None = None, cache_loc=False):
     if src is buf and isinstance(src, torch.Tensor):
         return src if src.ndim and src.shape[0] == size else None
-    expected_src = size if live_size is None else live_size
-    if (
-        not isinstance(src, torch.Tensor) or not isinstance(buf, torch.Tensor)
-        or src.ndim == 0 or buf.ndim == 0 or src.shape[0] != expected_src or buf.shape[0] < size
-        or buf.device != src.device or buf.shape[1:] != src.shape[1:]
-    ):
+    exp = size if live_size is None else live_size
+    if (not isinstance(src, torch.Tensor) or not isinstance(buf, torch.Tensor) or not src.ndim or not buf.ndim
+            or src.shape[0] != exp or buf.shape[0] < size or buf.device != src.device or buf.shape[1:] != src.shape[1:]):
         return None
-    # Keep INT64 cache slots read-only instead of mutating host runner.buffers.out_cache_loc before TP admission;
-    # downstream Triton/eager staging clamps INT64 slots directly into MK-private session buffers.
     i64_narrow = (
-        cache_loc and expected_src == size and src.dtype == torch.int64 and buf.dtype == torch.int32
-        and src.shape == (size,) and buf.ndim == 1 and src.is_contiguous()
-        and buf.is_contiguous() and buf.storage_offset() == 0
+        cache_loc and exp == size and src.dtype == torch.int64 and buf.dtype == torch.int32
+        and src.shape == (size,) and buf.ndim == 1 and src.is_contiguous() and buf.is_contiguous() and buf.storage_offset() == 0
     )
     if src.dtype != buf.dtype and not i64_narrow:
         return None
-    if expected_src == size and _storage(src) == _storage(buf):
-        exact_prefix = src.dtype == buf.dtype and src.storage_offset() == buf.storage_offset() and src.stride() == buf.stride()
-        return src if exact_prefix else None
-    if i64_narrow:
-        return src
-    return buf[:size]
+    if exp == size and _storage(src) == _storage(buf):
+        return src if (src.dtype == buf.dtype and src.storage_offset() == buf.storage_offset() and src.stride() == buf.stride()) else None
+    return src if i64_narrow else buf[:size]
 
 
 def _host_staged_draft_batch(runner, static_forward_batch, live_rows: int, bucket_rows: int, *, steps: int = 0):
     """Build a read-only static-address view reusing host EAGLEDraftCudaGraphRunner staging buffers."""
     buffers, seed = getattr(runner, "buffers", None), getattr(static_forward_batch, "spec_info", None)
-    if (
-        buffers is None or seed is None or static_forward_batch.batch_size != bucket_rows
-        or not valid_padding(getattr(static_forward_batch, "num_padding", 0), bucket_rows, live_rows)
-    ):
-        return None
-    spec_bufs = tuple(getattr(buffers, n, None) for n in ("topk_index", "hidden_states", "dsa_seed_topk"))
     eff_steps = steps if steps > 0 else int(getattr(runner, "speculative_num_steps", 0))
-    if eff_steps <= 0:
+    if (buffers is None or seed is None or eff_steps <= 0 or static_forward_batch.batch_size != bucket_rows
+            or not valid_padding(getattr(static_forward_batch, "num_padding", 0), bucket_rows, live_rows)):
         return None
-    topk = _host_staged_tensor(getattr(seed, "topk_index", None), spec_bufs[0], bucket_rows, live_size=live_rows)
-    hidden = _host_staged_tensor(getattr(seed, "hidden_states", None), spec_bufs[1], bucket_rows, live_size=live_rows)
-    indices = _host_staged_tensor(getattr(seed, "dsa_topk_indices", None), spec_bufs[2], bucket_rows, live_size=live_rows)
+    topk, hidden, indices = (
+        _host_staged_tensor(getattr(seed, sf, None), getattr(buffers, bf, None), bucket_rows, live_size=live_rows)
+        for sf, bf in (("topk_index", "topk_index"), ("hidden_states", "hidden_states"), ("dsa_topk_indices", "dsa_seed_topk"))
+    )
     if topk is None or hidden is None or indices is None:
         return None
-    batch_fields = (("seq_lens", bucket_rows), ("req_pool_indices", bucket_rows), ("positions", bucket_rows), ("out_cache_loc", bucket_rows * eff_steps))
     batch_vals, unchanged = {}, True
-    for attr, size in batch_fields:
+    for attr, size in (("seq_lens", bucket_rows), ("req_pool_indices", bucket_rows), ("positions", bucket_rows), ("out_cache_loc", bucket_rows * eff_steps)):
         src = getattr(static_forward_batch, attr, None)
-        value = _host_staged_tensor(src, getattr(buffers, attr, None), size, cache_loc=attr == "out_cache_loc")
-        if value is None:
+        if (val := _host_staged_tensor(src, getattr(buffers, attr, None), size, cache_loc=attr == "out_cache_loc")) is None:
             return None
-        batch_vals[attr] = value
-        unchanged = unchanged and value is src
-    if (
-        unchanged and live_rows == bucket_rows
-        and topk is seed.topk_index and hidden is seed.hidden_states and indices is seed.dsa_topk_indices
-    ):
+        batch_vals[attr], unchanged = val, unchanged and val is src
+    if unchanged and live_rows == bucket_rows and topk is seed.topk_index and hidden is seed.hidden_states and indices is seed.dsa_topk_indices:
         return static_forward_batch
-    staged_spec = SimpleNamespace(topk_index=topk, hidden_states=hidden, dsa_topk_indices=indices)
-    return SimpleNamespace(**{**vars(static_forward_batch), **batch_vals, "spec_info": staged_spec, "num_padding": 0})
+    return SimpleNamespace(**{**vars(static_forward_batch), **batch_vals, "spec_info": SimpleNamespace(topk_index=topk, hidden_states=hidden, dsa_topk_indices=indices), "num_padding": 0})
 
 
 @contextmanager
@@ -1372,12 +1306,13 @@ def capture_draft_session(
     from bladert.graph.capture import UnsupportedNativeCapture
 
     from .glm53_flash_bridge import DraftCapture
-    from .glm53_flash_session import _static_tuning_config, is_fatal_device_error, run_static_tuning
+    from .glm53_flash_session import (
+        _static_tuning_config, agree_comm_sequence, is_fatal_device_error, run_static_tuning, verified_tp_control_group,
+    )
+    from .glm53_flash_target_graph import _extract_comm_nodes
 
     all_admit = _lazy_integration_symbol("all_admit")
-    worker = getattr(runner, "eagle_worker", None)
-    binding = backend.npu_binding
-    stepwise = mode == "draft_decode_step"
+    worker, binding, stepwise = getattr(runner, "eagle_worker", None), backend.npu_binding, mode == "draft_decode_step"
     label = "Draft step" if stepwise else "Draft suffix"
     unit = fatal_error = None
     ready = tuning_enabled = False
@@ -1390,7 +1325,6 @@ def capture_draft_session(
     ):
         tuning_enabled = all_admit(_static_tuning_config(True, all_admit))
         try:
-            draft_capture.tuning_enabled = tuning_enabled
             unit = _record_draft(binding, draft_capture, mode=mode)
             if unit is not None:
                 unit._npu_binding = binding
@@ -1406,31 +1340,11 @@ def capture_draft_session(
         if unit is not None:
             unit.close()
         raise RuntimeError(f"GLM-5.3-Flash {label} capture failed on a TP rank for {shape_key}") from fatal_error
-    admitted = all_admit(ready)
-    ctrl_group = None
-    rank = _dist_rank()
-
-    def _safe_close_draft():
-        if unit is None:
-            return
-        if callable(synchronize):
-            try:
-                synchronize()
-            except Exception:  # pylint: disable=broad-exception-caught
-                logger.exception("[sgl_npu_mega] GLM-5.3-Flash %s synchronize failed during rollback", label)
-        try:
-            unit.close()
-        except Exception:  # pylint: disable=broad-exception-caught
-            logger.exception("[sgl_npu_mega] GLM-5.3-Flash %s close failed during rollback", label)
-
+    admitted, ctrl_group, rank = all_admit(ready), None, _dist_rank()
     try:
         if admitted and unit is not None:
-            from .glm53_flash_session import agree_comm_sequence, verified_tp_control_group
-            from .glm53_flash_target_graph import _extract_comm_nodes
-
             ctrl_group = verified_tp_control_group()
-            runtime_comm = _extract_comm_nodes(getattr(getattr(unit, "session", None), "runtime", None))
-            if not agree_comm_sequence(runtime_comm, ctrl_group=ctrl_group):
+            if not agree_comm_sequence(_extract_comm_nodes(getattr(getattr(unit, "session", None), "runtime", None)), ctrl_group=ctrl_group):
                 logger.warning("[sgl_npu_mega] GLM-5.3-Flash %s recorded TP collective sequence mismatch, declining group shape=%s", label, shape_key)
                 admitted = False
         if admitted:
@@ -1450,16 +1364,14 @@ def capture_draft_session(
             ):
                 logger.info("[sgl_npu_mega] GLM-5.3-Flash %s static tuning completed shape=%s rank=%d", label, shape_key, rank)
         if not admitted and unit is not None:
-            _safe_close_draft()
+            safe_close_unit(unit, synchronize, label)
             unit = None
     except Exception:
-        _safe_close_draft()
+        safe_close_unit(unit, synchronize, label)
         raise
     logger.info("[sgl_npu_mega] GLM-5.3-Flash %s pre-captured shape=%s rank=%d admitted=%s", label, shape_key, rank, admitted)
-    emit_capture_audit(
-        binding, route=mode, shape_key=shape_key, admitted=admitted,
-        runtime=getattr(getattr(unit, "session", None), "runtime", None) if unit is not None else None,
-    )
+    emit_capture_audit(binding, route=mode, shape_key=shape_key, admitted=admitted,
+                       runtime=getattr(getattr(unit, "session", None), "runtime", None) if unit is not None else None)
     return unit if admitted else None
 
 
@@ -1477,9 +1389,8 @@ def supports_draft_metadata_deferral(binding, runner, shape_key, batch, suffix) 
         and isinstance(bucket_rows, int) and 1 <= batch.batch_size <= bucket_rows
         and valid_padding(getattr(batch, "num_padding", 0), batch.batch_size)
         and isinstance(suffix, Glm53FlashDraftSuffixSession) and suffix.steps == steps
-        and _inputs_ready(worker, batch)
         and isinstance(suffix.attention_inputs, Glm53FlashDraftCarriedAttentionInputs)
-        and suffix.attention_inputs.supports_independent_staging(runner, batch, bucket_rows=bucket_rows)
+        and suffix.attention_inputs.supports_independent_staging(runner, batch, bucket_rows=bucket_rows, check_seed=True)
     )
 
 
@@ -1586,17 +1497,17 @@ def prepare_draft_replay(bridge, backend, shape_key, batch, *, runner=None):
         selection = fields.pop("_npu_mk_draft_graph", None)
         selected = selection is not None and selection[0] is backend and selection[1] == shape_key
         suffix = selection[2] if selected else None
-        if ticket is not None and ticket.deferred:
-            if not (
-                ticket.belongs_to(runner, backend, getattr(runner, "draft_attn_backend", None))
-                and ticket.matches_round(batch, selection)
-            ):
-                error = RuntimeError("Draft metadata owner or batch changed before replay")
-                admit_replay(binding.vote_mode, False, error, fatal=True)
-                raise error
-            unit = bridge.prepare_fused(runner, shape_key, batch, suffix, materialize=ticket.materialize)
-        else:
-            unit = bridge.prepare_fused(runner, shape_key, batch, suffix)
+        if ticket is not None and ticket.deferred and not (
+            ticket.belongs_to(runner, backend, getattr(runner, "draft_attn_backend", None))
+            and ticket.matches_round(batch, selection)
+        ):
+            error = RuntimeError("Draft metadata owner or batch changed before replay")
+            admit_replay(binding.vote_mode, False, error, fatal=True)
+            raise error
+        unit = bridge.prepare_fused(
+            runner, shape_key, batch, suffix,
+            materialize=ticket.materialize if ticket is not None else None,
+        )
         if unit is not None:
             if ticket is not None:
                 ticket.discard()
@@ -1622,6 +1533,7 @@ def cleanup_draft_caches(backend) -> None:
     from .glm53_flash_session import clear_verified_tp_control_group
 
     release_draft_metadata_adapter(backend)
+    clear_draft_mx_cache()
     clear_verified_tp_control_group("Draft")
     clear_flash_runtime_caches()
 

@@ -19,6 +19,7 @@ from .env import env_int, warmup_enabled
 from .routing import TargetRoute, admit_replay, agree_target_route, all_admit
 
 logger = logging.getLogger(__name__)
+_NO_SHAPE = object()
 
 
 def _session_warmup_count() -> int:
@@ -64,6 +65,10 @@ class MegaGraphBackend(NPUCudaGraphBackend):
         self._session_seed_topk = {}
         self._output_copies = {}
         self._output_copy_shapes = {}
+
+    def has_target_sessions(self) -> bool:
+        """返回后端当前是否持有已发布的通用或短上下文 Session。"""
+        return bool(self._sessions or self._short_sessions)
 
     @staticmethod
     def _bridge_hook(bridge, name: str):
@@ -488,6 +493,8 @@ class MegaGraphBackend(NPUCudaGraphBackend):
     def prepare_replay(self, forward_batch):
         """Leave host batch loading enabled when the bridge depends on it."""
         bridge = getattr(self.npu_binding, "bridge", None)
+        if forward_batch is not None and (hook := self._bridge_hook(bridge, "before_host_load_batch")) is not None:
+            hook(self, self._decode_runner, forward_batch)
         if self._bridge_hook(bridge, "skip_host_load_batch") is False:
             return False
         prepare = getattr(super(), "prepare_replay", None)
@@ -595,13 +602,9 @@ class MegaGraphBackend(NPUCudaGraphBackend):
         return result
 
     def _copy_output_for_shape(self, shape_key, key, tensor, *, dtype=None):
-        tracked = getattr(self, "_output_copy_shapes", None)
-        if tracked is None:
-            tracked = self._output_copy_shapes = {}
-        tracked.setdefault(shape_key, set()).add(key)
-        return self._copy_output(key, tensor, dtype=dtype)
+        return self._copy_output(key, tensor, dtype=dtype, shape_key=shape_key)
 
-    def _copy_output(self, key, tensor, *, dtype=None):
+    def _copy_output(self, key, tensor, *, dtype=None, shape_key=_NO_SHAPE):
         """Keep two generations per output key for overlapping decode steps.
 
         Replay outputs stay isolated from the Session. Each key alternates
@@ -610,15 +613,23 @@ class MegaGraphBackend(NPUCudaGraphBackend):
         """
         dtype = tensor.dtype if dtype is None else dtype
         copies = self._output_copies
-        if key not in copies:
-            copies[key] = ([torch.empty_like(tensor, dtype=dtype),
-                            torch.empty_like(tensor, dtype=dtype)], 0)
-        buffers, index = copies[key]
+        entry = copies.get(key)
+        if entry is None:
+            entry = copies[key] = [
+                (torch.empty_like(tensor, dtype=dtype), torch.empty_like(tensor, dtype=dtype)), 0, _NO_SHAPE,
+            ]
+        buffers, index, last_shape = entry
+        if shape_key is not _NO_SHAPE and shape_key != last_shape:
+            tracked = getattr(self, "_output_copy_shapes", None)
+            if tracked is None:
+                tracked = self._output_copy_shapes = {}
+            tracked.setdefault(shape_key, set()).add(key)
+            entry[2] = shape_key
         result = buffers[index]
         if result.shape != tensor.shape or result.dtype != dtype or result.device != tensor.device:
             raise RuntimeError("Captured output contract changed; rebuild the graph")
         result.copy_(tensor)
-        copies[key] = (buffers, 1 - index)
+        entry[1] = 1 - index
         return result
 
     def _seed_topk_flags(self):

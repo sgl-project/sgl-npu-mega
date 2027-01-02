@@ -47,15 +47,11 @@ def add_rms_norm(
     weight: torch.Tensor,
     epsilon: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fused residual add + RMSNorm on NPU (``npu_add_rms_norm``) with a CPU FP32 fallback."""
-    if value.device.type == "npu":
-        import torch_npu
+    """Fused residual add + RMSNorm on NPU (``npu_add_rms_norm``)."""
+    import torch_npu
 
-        normalized, _, updated = torch_npu.npu_add_rms_norm(residual, value, weight, epsilon)
-        return normalized, updated
-    updated_fp32 = residual.float() + value.float()
-    normalized = F.rms_norm(updated_fp32, weight.shape, weight.float(), epsilon)
-    return normalized.to(value.dtype), updated_fp32.to(residual.dtype)
+    normalized, _, updated = torch_npu.npu_add_rms_norm(residual, value, weight, epsilon)
+    return normalized, updated
 
 
 class MtpInputProjection:
@@ -98,7 +94,9 @@ class MtpInputProjection:
         weights = (self.weight, self.embed_norm, self.hidden_norm, self.rotation)
         return tuple(weight for weight in weights if weight is not None)
 
-    def __call__(self, embedding: torch.Tensor, previous_hidden: torch.Tensor, *, capture=None) -> torch.Tensor:
+    def __call__(self, embedding: torch.Tensor, previous_hidden: torch.Tensor, *, capture=None, mx_weight=None) -> torch.Tensor:
+        if capture is None and (state := _DRAFT_CAPTURE.get()) is not None:
+            capture = state[0]
         if self.rotation is not None:
             previous_hidden = previous_hidden @ self.rotation
         normalized = torch.cat(
@@ -108,6 +106,22 @@ class MtpInputProjection:
             ),
             dim=-1,
         )
+        if mx_weight is not None:
+            if len(mx_weight) == 3 and capture is not None and normalized.device.type == "npu":
+                from sgl_npu_mega.operators.ascendc.mx_ops import try_mx_linear_cube
+
+                q, s = torch.ops.npu.npu_dynamic_mx_quant(normalized, dst_type=torch.float8_e4m3fn)
+                if (proj := try_mx_linear_cube(capture, q, s, *mx_weight)) is not None:
+                    return proj
+            elif len(mx_weight) == 2:
+                from .glm53_flash_ops import mx_linear
+
+                return mx_linear(normalized, *mx_weight)
+        if capture is not None and normalized.device.type == "npu":
+            from sgl_npu_mega.operators.ascendc.kda_conv_recurrent_onorm import try_kda_qkvbfg_proj
+
+            if (proj := try_kda_qkvbfg_proj(capture, normalized, self.weight)) is not None:
+                return proj
         return F.linear(normalized, self.weight)
 
 
@@ -115,8 +129,13 @@ class Glm53FlashDraftDecoder:
     """Run the Native NextN attention and MoE with separate TP reductions."""
 
     small_ops = False
+    allow_fused_mlp = False
+    return_lm_mx = False
 
-    def __init__(self, native, attention, moe_local, attention_sum, moe_sum):
+    def __init__(
+        self, native, attention, moe_local, attention_sum, moe_sum,
+        *, attn_group_name: str | None = None, moe_group_name: str | None = None,
+    ):
         layer = native.decoder
         if not layer.is_nextn or not layer.is_layer_sparse:
             raise ValueError("GLM-5.3-Flash Draft requires the Native NextN MoE decoder")
@@ -133,44 +152,99 @@ class Glm53FlashDraftDecoder:
         self.epsilons = tuple(float(norm.variance_epsilon) for norm in norms)
         self.attention, self.mlp = attention, moe_local
         self.attention_sum, self.moe_sum = attention_sum, moe_sum
+        self.attn_group_name = attn_group_name
+        self.moe_group_name = moe_group_name
 
     @property
     def borrowed(self) -> tuple[torch.Tensor, ...]:
         return (*self.weights, *getattr(self.mlp, "borrowed", ()))
 
-    def __call__(self, hidden: torch.Tensor, slots, pages, q_len, kv_len, carry) -> torch.Tensor:
+    def __call__(self, hidden: torch.Tensor, slots, pages, q_len, kv_len, carry, *, return_lm_mx: bool = False):
         attn_in = rms_norm(hidden, self.weights[0], self.epsilons[0])
-        return self._finish(hidden, self.attention(attn_in, slots, pages, q_len, kv_len, carry))
+        return self._finish(
+            hidden, self.attention(attn_in, slots, pages, q_len, kv_len, carry),
+            return_lm_mx=return_lm_mx,
+        )
 
-    def _finish(self, hidden: torch.Tensor, attn_partial: torch.Tensor) -> torch.Tensor:
+    def _finish(self, hidden: torch.Tensor, attn_partial: torch.Tensor, *, return_lm_mx: bool = False):
+        from sgl_npu_mega.operators.collectives import try_record_all_reduce_add_rms
+
+        from .glm53_flash_moe import DeferredMoeFinalize
         from .glm53_flash_ops import sparse_groups_enabled
 
         _, gamma_mlp, gamma_out = self.weights
         _, eps_mlp, eps_out = self.epsilons
-        mlp_in, residual = add_rms_norm(
-            self.attention_sum(attn_partial), hidden, gamma_mlp, eps_mlp
-        )
+        cap_state = _DRAFT_CAPTURE.get()
+        capture = None if cap_state is None else cap_state[0]
+        rows = int(hidden.shape[0])
+
+        # Attention 尾融合：1 核合并 AllReduce + Residual Add + RMSNorm + DualMxQuant (alg0 & alg1)
+        rms_quant = None
+        fused_attn = None
+        if (
+            capture is not None and self.attn_group_name is not None
+            and attn_partial.device.type == "npu" and getattr(self.mlp, "supports_shared_mx", False)
+        ):
+            fused_attn = try_record_all_reduce_add_rms(
+                capture, attn_partial, hidden, gamma_mlp, eps_mlp, self.attn_group_name, tail_mode="dmx",
+            )
+        if fused_attn is not None:
+            residual, mlp_in, q0, s0, q1, s1 = fused_attn
+            rms_quant = (q0, s0.view(rows, 64, 2), q1, s1.view(rows, 64, 2))
+        else:
+            mlp_in, residual = add_rms_norm(
+                self.attention_sum(attn_partial), hidden, gamma_mlp, eps_mlp
+            )
+
         # Static Draft suffix always uses draft=True to match Native NextN rounding order, enabling sparse groups and fused SwiGLU+MX for small batches.
         options = {"small_ops": True} if getattr(self, "small_ops", False) else {}
-        if _DRAFT_CAPTURE.get() is not None:
+        if getattr(self, "allow_fused_mlp", False):
+            options["allow_fused_mlp"] = True
+        if rms_quant is not None:
+            options["rms_quant"] = rms_quant
+        want_moe_p2p = (
+            capture is not None and self.moe_group_name is not None
+            and return_lm_mx and mlp_in.device.type == "npu" and 1 <= rows <= 16
+            and getattr(self.mlp, "moe", None) is not None
+        )
+        if capture is not None:
             allow_sparse = self.mlp.moe.tp_size == 8 and sparse_groups_enabled(mlp_in.shape[0])
-            mlp_partial = self.mlp(mlp_in, allow_sparse=allow_sparse, draft=True, **options)
+            mlp_partial = self.mlp(
+                mlp_in, allow_sparse=allow_sparse, draft=True, defer_finalize=want_moe_p2p, **options,
+            )
         else:
             mlp_partial = self.mlp(mlp_in)
+
+        if isinstance(mlp_partial, DeferredMoeFinalize):
+            scale = float(self.mlp.moe.routed_scaling_factor)
+            fused_moe = try_record_all_reduce_add_rms(
+                capture, mlp_partial.shared, residual, gamma_out, eps_out, self.moe_group_name,
+                moe_finalize=(
+                    mlp_partial.routed, mlp_partial.shared, mlp_partial.topk_weights, mlp_partial.inverse, scale,
+                ),
+                tail_mode="smx",
+            )
+            if fused_moe is None:
+                from bladert.graph.capture import UnsupportedNativeCapture
+
+                raise UnsupportedNativeCapture("GLM-5.3-Flash Draft requires fused MoE AllReduce+Add+RMSNorm")
+            result, q_lm, s_lm = fused_moe
+            return result, (q_lm, s_lm.view(rows, 64, 2))
+
         result, _ = add_rms_norm(
             self.moe_sum(mlp_partial), residual, gamma_out, eps_out
         )
         return result
 
     @classmethod
-    def from_native(cls, native, attention):
+    def from_native(cls, native, attention, *, max_rows=MAX_SERVING_BATCH_SIZE):
         from sglang.srt.layers.moe.utils import post_experts_reduction_group, post_experts_sum_is_one_all_reduce
         from sglang.srt.runtime_context import get_parallel
 
         from .glm53_flash_moe import Glm53FlashLocalMoE
 
         layer, parallel = native.decoder, get_parallel()
-        moe = Glm53FlashLocalMoE(layer.mlp)
+        moe = Glm53FlashLocalMoE(layer.mlp, max_rows=max_rows)
         if parallel.attn_tp_size == 1 and layer.mlp.tp_size == 1 and parallel.moe_ep_size == 1:
             return cls(native, attention, moe, lambda x: x, lambda x: x)
         if (
@@ -180,20 +254,34 @@ class Glm53FlashDraftDecoder:
             raise ValueError("GLM-5.3-Flash Draft requires full-width Native attention and MoE TP sums")
         from .glm53_flash_session import flash_tp_device_group
 
+        attn_group_name = flash_tp_device_group(parallel.attn_tp_group).group_name
+        moe_group_name = flash_tp_device_group(post_experts_reduction_group()).group_name
         return cls(
             native, attention, moe,
-            partial(_glm53_flash_draft_sum, group_name=flash_tp_device_group(parallel.attn_tp_group).group_name),
-            partial(_glm53_flash_draft_sum, group_name=flash_tp_device_group(post_experts_reduction_group()).group_name),
+            partial(_glm53_flash_draft_sum, group_name=attn_group_name),
+            partial(_glm53_flash_draft_sum, group_name=moe_group_name),
+            attn_group_name=attn_group_name,
+            moe_group_name=moe_group_name,
         )
 
 
 def run_draft_suffix(embed, projection, decoder_step, select_token, tokens, hidden, write_slots, step_inputs, carry, retain):
     """Consume the host seed and select one token per remaining step."""
     candidate_rows = [tokens]
+    want_lm_mx = bool(getattr(decoder_step, "return_lm_mx", False))
     for slots, (pages, q_len, kv_len) in zip(write_slots, step_inputs, strict=True):
         projected = projection(embed(tokens), hidden)
-        hidden = decoder_step(projected, slots, pages, q_len, kv_len, carry)
-        tokens = cast_tensor(select_token(hidden), candidate_rows[0].dtype)
+        if want_lm_mx:
+            out = decoder_step(projected, slots, pages, q_len, kv_len, carry, return_lm_mx=True)
+            if isinstance(out, tuple) and len(out) == 2:
+                hidden, lm_mx = out
+                tokens = cast_tensor(select_token(hidden, pre_quant=lm_mx), candidate_rows[0].dtype)
+            else:
+                hidden = out
+                tokens = cast_tensor(select_token(hidden), candidate_rows[0].dtype)
+        else:
+            hidden = decoder_step(projected, slots, pages, q_len, kv_len, carry)
+            tokens = cast_tensor(select_token(hidden), candidate_rows[0].dtype)
         retain(tokens)
         candidate_rows.append(tokens)
     return tuple(candidate_rows)
@@ -300,18 +388,9 @@ class Glm53FlashDraftMLA:
             return fp8_sparse_mla(capture, query, kv, indices, pages, query_lengths, lengths,
                                   scale=self.scale, zero_rope=self.q_rope)
         if query.device.type != "npu":
-            masked_write(self.slots.view(-1, 512), write_slots, self._kv_mask, update.view(rows, 512), protect_zero=True)
-            # CPU reference uses logical indices and the physical cache page size.
-            page_size, positions = self.latent.shape[1], indices.squeeze(-2)
-            offsets = positions.div(page_size, rounding_mode="floor")
-            valid = (positions >= 0) & (positions < lengths[:, None]) & (offsets < pages.shape[1])
-            page_ids = pages.gather(1, offsets.clamp(0, pages.shape[1] - 1).long())
-            valid = valid & (page_ids >= 0) & (page_ids < self.latent.shape[0])
-            selected = self.latent[page_ids.where(valid, 0).long(), positions.remainder(page_size).long(), 0]
-            values = torch.where(valid[..., None], selected.float(), 0.0)
-            scores = (torch.einsum("thd,tkd->thk", query.float(), values) * self.scale).masked_fill(~valid[:, None, :], -torch.inf)
-            scores = torch.where(valid.any(dim=-1)[:, None, None], scores, 0.0)
-            return torch.einsum("thk,tkd->thd", scores.softmax(dim=-1), values).to(query.dtype)
+            from bladert.graph.capture import UnsupportedNativeCapture
+
+            raise UnsupportedNativeCapture("GLM-5.3-Flash Draft MLA requires NPU execution")
         capture_state = _DRAFT_CAPTURE.get()
         if capture_state is not None:
             capture, slot_chain = capture_state
@@ -348,7 +427,10 @@ class Glm53FlashDraftAttention:
             previous = chain.get(id(self.mla), self.mla.latent)
             prepare.update(capture=capture, kv_target=(previous, write_slots, self.mla._kv_mask))
         _, query, update = self.projections.prepare(hidden, need_index_query=False, **prepare)
-        return self.projections.finish_local(self.mla(query, update, write_slots, carried_indices.unsqueeze(1), pages, query_lengths, kv_lengths))
+        attn_out = self.mla(
+            query, update, write_slots, carried_indices.unsqueeze(1), pages, query_lengths, kv_lengths,
+        )
+        return self.projections.finish_local(attn_out)
 
 
 def _weight(module, shape, device, name, *, allow_bias=False):
@@ -366,13 +448,15 @@ def _norm_parameters(module, width, device, name):
 
 
 def _head_projection(value, weight, *, transpose_weight=False):
-    if value.device.type == "npu":
-        import torch_npu
+    if value.device.type != "npu":
+        from bladert.graph.capture import UnsupportedNativeCapture
 
-        return torch_npu.npu_transpose_batchmatmul(
-            value, weight, perm_x1=(1, 0, 2), perm_x2=(0, 2, 1) if transpose_weight else (0, 1, 2), perm_y=(1, 0, 2),
-        )
-    return torch.bmm(value.transpose(0, 1), weight.transpose(1, 2) if transpose_weight else weight).transpose(0, 1).contiguous()
+        raise UnsupportedNativeCapture("GLM-5.3-Flash MLA head projection requires NPU execution")
+    import torch_npu
+
+    return torch_npu.npu_transpose_batchmatmul(
+        value, weight, perm_x1=(1, 0, 2), perm_x2=(0, 2, 1) if transpose_weight else (0, 1, 2), perm_y=(1, 0, 2),
+    )
 
 
 def _linear_weights(module, out, inner, device, name):
@@ -456,31 +540,20 @@ class Glm53FlashDraftMLAProjections:
         if hidden.ndim != 2 or hidden.shape[1] != 4096 or not 1 <= hidden.shape[0] <= self.max_rows or hidden.dtype != torch.bfloat16 or hidden.device != self.q_a.device:
             raise ValueError(f"GLM-5.3-Flash NextN MLA requires 1..{self.max_rows} BF16 hidden rows")
         if self.fused_qkv_split:
-            if pre_quant is not None:
-                q, s = pre_quant
-                raw_qkv = mxfp8_projection(q, self.qkv_a, s, self.qkv_a_scale, torch.bfloat16)
-            else:
-                raw_qkv = apply_linear(hidden, self.qkv_a, self.qkv_a_scale)
+            raw_qkv = (
+                mxfp8_projection(pre_quant[0], self.qkv_a, pre_quant[1], self.qkv_a_scale, torch.bfloat16)
+                if pre_quant is not None else apply_linear(hidden, self.qkv_a, self.qkv_a_scale)
+            )
             if (kv_target is not None and self.q_b_scale is not None and self.heads == 8
                     and self.q_norm_bias is None and self.kv_norm_bias is None):
                 from sgl_npu_mega.operators.ascendc.dsa_masked_scatter import try_dual_branch_rms
 
-                result = try_dual_branch_rms(capture, raw_qkv, self.q_norm, self.kv_norm, *kv_target,
-                                             self.q_eps, self.kv_eps)
-                if result is not None:
+                if (result := try_dual_branch_rms(capture, raw_qkv, self.q_norm, self.kv_norm, *kv_target, self.q_eps, self.kv_eps)) is not None:
                     q_lora, q, s, written = result
-                    query = mxfp8_projection(q, self.q_b, s, self.q_b_scale, torch.bfloat16)
-                    return q_lora, self._absorb_query(query), WrittenKV(written)
-            if capture is not None:
-                from .glm53_flash_ops import record_glm53_flash_verify_split
+                    return q_lora, self._absorb_query(mxfp8_projection(q, self.q_b, s, self.q_b_scale, torch.bfloat16)), WrittenKV(written)
+            from .glm53_flash_ops import record_glm53_flash_verify_split
 
-                raw_q, raw_kv = record_glm53_flash_verify_split(capture, raw_qkv, (1536, 512))
-            else:
-                raw_q, raw_kv = (p.contiguous() for p in raw_qkv.split((1536, 512), dim=-1))
-        elif pre_quant is not None and self.q_a_scale is not None:
-            q, s = pre_quant
-            raw_q = mxfp8_projection(q, self.q_a, s, self.q_a_scale, torch.bfloat16)
-            raw_kv = mxfp8_projection(q, self.kv_a, s, self.kv_a_scale, torch.bfloat16)
+            raw_q, raw_kv = record_glm53_flash_verify_split(capture, raw_qkv, (1536, 512))
         else:
             raw_q, raw_kv = apply_linear(hidden, self.q_a, self.q_a_scale), apply_linear(hidden, self.kv_a, self.kv_a_scale)
         update = _biased_rms_norm(raw_kv, self.kv_norm, self.kv_eps, self.kv_norm_bias).unsqueeze(1)

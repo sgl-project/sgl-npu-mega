@@ -629,17 +629,17 @@ class CollectiveCaptureTests(unittest.TestCase):
 
 
     def test_pre4_ub_includes_last_full_vector_load(self):
-        # RowAlign uses registers only and allocates no fallback FP32 buffer; the final stream starts at 16 + 3 * 8 and requires 64 floats for a full vector load.
+        # RowAlign uses registers only; Sinkhorn-tail Pre4 additionally accounts for MhcSinkhornTailUb.
         row_required = 64 + 8 * 64 + 256 + 128 + (2 * 8 + 8) * 512 + 4 * 512 * 2
-        pre4_required = row_required + 16 * 512 * 4 + (16 + 3 * 8 + 64) * 4
+        pre4_rms_required = row_required + 16 * 512 * 4 + (16 + 3 * 8 + 64) * 4 + 32 + 256 + 32 + 512 + 1024 + 3 * 4096 * 2 + 256
         for rows in (4, 5, 6, 7, 8):
             numel = rows * 4096
-            for variant, req in (("oneshot_row", row_required), ("oneshot_row_pre4", pre4_required)):
+            for variant, req in (("oneshot_row", row_required), ("oneshot_row_pre4_rms", pre4_rms_required)):
                 for budget, expected in ((req - 1, False), (req, True)):
                     with patch.object(collectives_provider, "_P2P_MAX_UB_BYTES", budget):
                         self.assertIs(NativeCollectives._mhc_post_ub_fits(variant, numel, 64, 8), expected)
         for bad_rows in (1, 2, 3, 9, 12):
-            self.assertFalse(NativeCollectives._mhc_post_ub_fits("oneshot_row_pre4", bad_rows * 4096, 64, 8))
+            self.assertFalse(NativeCollectives._mhc_post_ub_fits("oneshot_row_pre4_rms", bad_rows * 4096, 64, 8))
             self.assertFalse(NativeCollectives._mhc_post_ub_fits("oneshot_row", bad_rows * 4096, 64, 8))
 
     def test_collective_creation_votes_before_hccl_warmup(self):
@@ -1180,42 +1180,86 @@ class CollectiveCaptureTests(unittest.TestCase):
             self.assertEqual(votes, [(True, True), (True, sync_side_effect is None)])
             destroy_mock.assert_called_once_with(hccl_group)
 
-    def test_mhc_post_reuse_only_and_no_unilateral_variant_downgrade(self):
+    def test_mhc_post_reuse_only_and_sinkhorn_vocab_ag_contracts(self):
+        from sgl_npu_mega.models.glm53_flash import glm53_flash_session as sess
+        from sgl_npu_mega.operators.collectives import build as cbuild
+
+        for key in ("mhc_row_moe", "twoshot_mhc_post_moe", "mhc_row_pre4_rms", "mhc_row_pre4_moe_rms",
+                    "mhc_row_pre4_smx", "mhc_row_pre4_moe_smx", "mhc_row_pre4_dmx", "add_rms_dmx", "moe_add_rms_smx", "vocab_ag_fp32"):
+            self.assertIn(key, cbuild._P2P_BINARY_SPECS)
+        for bad_kw in (dict(row_align=False, fuse_pre4=True, sinkhorn_tail="rms"), dict(row_align=False, fuse_moe=True),
+                       dict(row_align=True, fuse_pre4=True, sinkhorn_tail=None), dict(row_align=True, fuse_pre4=True, fuse_moe=True, sinkhorn_tail="dmx")):
+            with self.assertRaises(ValueError):
+                cbuild.build_p2p_mhc_post(Path("."), Path("."), **bad_kw)
+        for fuse_moe, tail in ((False, "rms"), (True, "rms"), (True, "dmx")):
+            with self.assertRaises(ValueError):
+                cbuild.build_p2p_add_rms("/tmp", "/tmp", fuse_moe=fuse_moe, tail_mode=tail)
+        self.assertTrue((Path(cbuild.__file__).with_name("sources") / cbuild._P2P_BINARY_SPECS["vocab_ag_fp32"][0]).is_file())
+        self.assertTrue(NativeCollectives._p2p_vocab_ag_ub_fits(48, 19360, 64, 8) and NativeCollectives._p2p_vocab_ag_ub_fits(96, 19360, 64, 8) and not NativeCollectives._p2p_vocab_ag_ub_fits(129, 19360, 64, 8))
+        sess._VERIFIED_P2P_VOCAB_AG_READY = True
+        sess.clear_verified_tp_control_group("Verify")
+        self.assertFalse(sess.verified_p2p_vocab_ag_ready())
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             provider = self._p2p_provider(root)
             provider.world = 8
             provider._p2p_state = dict(rank=0, peer_ptrs=[0x1000 + i * 256 for i in range(8)])
             provider._p2p_domain, provider._p2p_metas = object(), {}
-            # 1) _REUSE_ONLY blocks rank-local compilation when mhc_post cache misses.
             with (
                 patch.object(collectives_provider, "build_p2p_mhc_post") as builder,
                 collectives_provider.use_prepared_collectives(p2p_fixed_lanes=True, p2p_max_bytes=192 << 10),
             ):
-                self.assertIsNone(provider._resolve_mhc_post_binary("oneshot_row_pre4"))
+                self.assertIsNone(provider._resolve_mhc_post_binary("oneshot_row_pre4_rms"))
                 builder.assert_not_called()
-                self.assertNotIn("oneshot_row_pre4", provider.__dict__.get("_p2p_mhc_post_binaries", {}))
+                self.assertNotIn("oneshot_row_pre4_rms", provider.__dict__.get("_p2p_mhc_post_binaries", {}))
 
-            # 2) Missing oneshot_row_pre4 must raise instead of unilaterally downgrading to oneshot_row.
-            x = torch.empty(6, 4096, dtype=torch.bfloat16)
-            res = x.new_empty(6, 4, 4096)
-            h_res, h_post, phi = torch.empty(6, 16), torch.empty(6, 4), torch.empty(24, 16384)
-            seen = []
+            rows = 6
+            routed, shared = torch.empty(rows * 8, 4096, dtype=torch.bfloat16), torch.empty(rows, 4096, dtype=torch.bfloat16)
+            weights, inv = torch.empty(rows, 8, dtype=torch.float32), torch.empty(rows * 8, dtype=torch.int32)
+            res, h_res, h_post = torch.empty(rows, 4, 4096, dtype=torch.bfloat16), torch.empty(rows, 16), torch.empty(rows, 4)
+            phi, alpha, bias, gamma = torch.empty(24, 16384), torch.empty(3), torch.empty(24), torch.empty(4096, dtype=torch.bfloat16)
 
-            def _resolve(variant):
-                seen.append(variant)
-                return None if variant == "oneshot_row_pre4" else (root / "row.bin", "row", {})
+            @contextmanager
+            def _env(resolver, max_b=192 << 10):
+                with (patch.object(collectives_provider, "_vector_core_count", return_value=64), patch.object(collectives_provider, "tensor_layout", return_value="ND"),
+                      patch.object(provider, "_p2p_channel_state", return_value=(provider._p2p_state, provider._p2p_metas, provider._p2p_domain, True)),
+                      patch.object(provider, "_resolve_mhc_post_binary", side_effect=resolver),
+                      collectives_provider.override_p2p_max_bytes(max_b, p2p_twoshot_max_bytes=2 << 20)):
+                    yield
 
-            with (
-                patch.object(collectives_provider, "_vector_core_count", return_value=64),
-                patch.object(collectives_provider, "tensor_layout", return_value="ND"),
-                patch.object(provider, "_p2p_channel_state", return_value=(provider._p2p_state, provider._p2p_metas, provider._p2p_domain, True)),
-                patch.object(provider, "_resolve_mhc_post_binary", side_effect=_resolve),
-                collectives_provider.override_p2p_max_bytes(192 << 10),
-                self.assertRaisesRegex(NotImplementedError, "oneshot_row_pre4"),
-            ):
-                provider.prepare_all_reduce_mhc_post(x, res, h_res, h_post, object(), row_align=True, next_phi=phi)
-            self.assertEqual(seen, ["oneshot_row_pre4"])
+            with _env(lambda v: (root / f"{v}.bin", collectives_provider._MHC_POST_SPECS[v][1], {"regs": 1})):
+                for mode, use_moe, exp_out in (("rms", False, 2), ("smx", True, 4), ("dmx", False, 6)):
+                    k = provider.prepare_all_reduce_mhc_post(shared, res, h_res, h_post, object(), row_align=True, next_phi=phi,
+                                                             moe_finalize=(routed, shared, weights, inv) if use_moe else None,
+                                                             sinkhorn_tail=(mode, alpha, bias, gamma, 1e-5, 1e-6, 1e-5))
+                    self.assertEqual(len(k.outputs), exp_out)
+                for bad_kw in (dict(row_align=True, next_phi=phi), dict(row_align=True, moe_finalize=(routed, shared.clone(), weights, inv)),
+                               dict(row_align=False, next_phi=phi, sinkhorn_tail=("rms", alpha, bias, gamma, 1e-5, 1e-6, 1e-5)),
+                               dict(row_align=True, next_phi=phi, sinkhorn_tail=("dmx", alpha, bias, gamma, 1e-5, 1e-6, 0.0))):
+                    with self.assertRaises(NotImplementedError):
+                        provider.prepare_all_reduce_mhc_post(shared, res, h_res, h_post, object(), **bad_kw)
+            with _env(lambda _: None, max_b=0), self.assertRaisesRegex(NotImplementedError, "disabled"):
+                provider.prepare_p2p_vocab_allgather_fp32(torch.empty(6, 19360, dtype=torch.bfloat16), object())
+
+            x1 = torch.empty(1, 4096, dtype=torch.bfloat16)
+            r8, w8, inv8 = torch.empty(8, 4096, dtype=torch.bfloat16), torch.empty(1, 8, dtype=torch.float32), torch.empty(8, dtype=torch.int32)
+            for bad_s in (float("inf"), float("nan"), 1e39):
+                with patch.object(collectives_provider, "_vector_core_count", return_value=64), patch.object(collectives_provider, "tensor_layout", return_value="ND"), self.assertRaises(NotImplementedError):
+                    provider.prepare_all_reduce_add_rms(x1, x1, gamma, 1e-5, object(), tail_mode="smx", moe_finalize=(r8, x1, w8, inv8, bad_s))
+
+            src_dir = root / "src"
+            src_dir.mkdir()
+            tpl, hdr, host_cpp = src_dir / "p2p_vocab_allgather_fp32.cpp.in", src_dir / "p2p_channel_layout.h", src_dir / "tiling.cpp"
+            tpl.write_text("// v\n", encoding="utf-8")
+            hdr.write_text("// l1\n", encoding="utf-8")
+            host_cpp.write_text("// h1\n", encoding="utf-8")
+            k1 = cbuild._fast_cache_key(root, src_dir, {tpl: tpl.read_bytes()}, (), (), (), include_host=False, extra_headers=(hdr,))
+            host_cpp.write_text("// h2\n", encoding="utf-8")
+            k2 = cbuild._fast_cache_key(root, src_dir, {tpl: tpl.read_bytes()}, (), (), (), include_host=False, extra_headers=(hdr,))
+            hdr.write_text("// l2\n", encoding="utf-8")
+            k3 = cbuild._fast_cache_key(root, src_dir, {tpl: tpl.read_bytes()}, (), (), (), include_host=False, extra_headers=(hdr,))
+            self.assertTrue(k1 == k2 and k1 != k3)
 
 
 if __name__ == "__main__":

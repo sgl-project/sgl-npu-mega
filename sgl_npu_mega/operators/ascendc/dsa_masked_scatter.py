@@ -1,18 +1,18 @@
 """Capture-only DSA cache update with a replayed, storage-aliased output."""
 
 import torch
-from bladert.graph.ops import AscendCOp, CaptureResult, KernelType, OpType, register
+from bladert.graph.ops import CaptureResult, KernelType, OpType, register
 
 from sgl_npu_mega.operators._device import available_vector_cores, is_contig_tensor, is_valid_fp32_eps
 
-from ._payload import has_kernels, has_kernels_or_warn
+from ._payload import CaptureOnlyAscendCOp, has_kernels, has_kernels_or_warn
 
 _MAX_ROWS = 128
 _MAX_ROW_BYTES = 4096
 
 
 @register("mk_ascendc", op_type=OpType.register("DSA_MASKED_SCATTER"), kernel_type=KernelType.AscendC_VEC)
-class DsaMaskedScatterOp(AscendCOp):
+class DsaMaskedScatterOp(CaptureOnlyAscendCOp):
     """Expose the external table as a distinct output ID on the same storage."""
 
     kernel = "dsa_masked_scatter"
@@ -29,9 +29,6 @@ class DsaMaskedScatterOp(AscendCOp):
             outputs=[table.detach()],
             options={"attrs": {"protect_zero": int(protect_zero), "blocks": min(rows.numel(), 32)}},
         )
-
-    def eager(self, *args, **kwargs):
-        raise NotImplementedError("dsa_masked_scatter is capture-only")
 
 
 def _available():
@@ -70,16 +67,13 @@ def try_dsa_masked_scatter(capture, table, rows, mask, values, *, protect_zero=F
 
 
 @register("mk_ascendc", op_type=OpType.register("PACK_SCATTER_DSA_FP8_ROPE0"), kernel_type=KernelType.AscendC_VEC)
-class PackScatterRope0Op(AscendCOp):
+class PackScatterRope0Op(CaptureOnlyAscendCOp):
     kernel = "pack_scatter_dsa_fp8_rope0"
     schema = "pack_scatter_dsa_fp8_rope0(Tensor(a) table, Tensor rows, Tensor mask, Tensor values, Tensor scales) -> Tensor(a)"
 
     def capture(self, table, rows, mask, values, scales):
         return CaptureResult(inputs=[table, rows, mask, values, scales], outputs=[table.detach()],
                              options={"attrs": {"blocks": min(rows.numel(), 32)}})
-
-    def eager(self, *args, **kwargs):
-        raise NotImplementedError("pack_scatter_dsa_fp8_rope0 is capture-only")
 
 
 def _rope0_available():
@@ -150,7 +144,7 @@ def _kpool_fused_supported(index_k, index_scale, tail_key, tail_score, key, scor
 
 
 @register("mk_ascendc", op_type=OpType.register("DSA_KPOOL_WRITE_FUSED"), kernel_type=KernelType.AscendC_VEC)
-class KPoolWriteFused(AscendCOp):
+class KPoolWriteFused(CaptureOnlyAscendCOp):
     """Update the tail ring and compressed key pool in active row order, keeping the last active write for duplicate slots."""
 
     kernel = "dsa_kpool_write_fused"
@@ -176,9 +170,6 @@ class KPoolWriteFused(AscendCOp):
             outputs=[index_k.detach(), index_scale.detach(), tail_key.detach(), tail_score.detach()],
             options={"attrs": {"blocks": blocks}},
         )
-
-    def eager(self, *args, **kwargs):
-        raise NotImplementedError("dsa_kpool_write_fused is capture-only")
 
 
 def try_kpool_write_fused(capture, index_k, index_scale, tail_key, tail_score, key, score, ape,
@@ -235,7 +226,7 @@ def _validate_dual_branch(x, q_weight, kv_weight, table, slots, mask, q_eps, kv_
 
 
 @register("mk_ascendc", op_type=OpType.register("DUAL_BRANCH_RMS_MX_FP8_KV_SCATTER"), kernel_type=KernelType.AscendC_VEC)
-class DualBranchRms(AscendCOp):
+class DualBranchRms(CaptureOnlyAscendCOp):
     kernel = "dual_branch_rms_mx_fp8_kv_scatter"
     schema = (kernel + "(Tensor x, Tensor q_weight, Tensor kv_weight, Tensor(a) table, Tensor slots, "
               "Tensor mask, float q_eps, float kv_eps) -> (Tensor, Tensor, Tensor, Tensor(a))")
@@ -248,9 +239,6 @@ class DualBranchRms(AscendCOp):
                    x.new_empty((rows, 48), dtype=torch.float8_e8m0fnu), table.detach()]
         return CaptureResult(inputs=inputs, outputs=outputs,
                              options={"attrs": dict(blocks=blocks, q_eps=q_eps, kv_eps=kv_eps)})
-
-    def eager(self, *args, **kwargs):
-        raise NotImplementedError("dual_branch_rms_mx_fp8_kv_scatter is capture-only")
 
 
 def try_dual_branch_rms(capture, x, q_weight, kv_weight, kv, slots, mask, q_eps, kv_eps):

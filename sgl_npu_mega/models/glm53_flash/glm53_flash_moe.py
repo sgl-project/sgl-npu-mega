@@ -1,6 +1,7 @@
 """GLM-5.3-Flash MXFP8 projections, local experts and native MoE capture."""
 
 from functools import cache
+from typing import NamedTuple
 
 import torch
 
@@ -55,17 +56,14 @@ def extract_glm53_flash_mx_mlp_weights(mlp):
 
 
 def forward_glm53_flash_fused_mx_mlp(capture, mlp, hidden, *, extracted=None, pre_quant=None):
-    from bladert.graph.capture import UnsupportedNativeCapture
-
     from sgl_npu_mega.operators.native.swiglu_mx_quant import record_swiglu_mx_quant, supports_swiglu_mx_quant
 
     extracted = extract_glm53_flash_mx_mlp_weights(mlp) if extracted is None else extracted
     if extracted is None:
         return None
-    gu_m, dn_m, w_gu_o, s_gu_o, w_dn_o, s_dn_o, w_gu, s_gu, w_dn, s_dn = extracted
+    *_, w_gu, s_gu, w_dn, s_dn = extracted
     if (
-        gu_m.weight is not w_gu_o or gu_m.weight_scale_inv is not s_gu_o or dn_m.weight is not w_dn_o or dn_m.weight_scale_inv is not s_dn_o
-        or not isinstance(hidden, torch.Tensor) or hidden.device.type != "npu" or hidden.device != w_gu.device
+        not isinstance(hidden, torch.Tensor) or hidden.device.type != "npu" or hidden.device != w_gu.device
         or hidden.dtype != torch.bfloat16 or hidden.ndim != 2 or not 1 <= hidden.shape[0] <= MAX_VERIFY_TOKENS
         or hidden.shape[1] != w_gu.shape[0] or not hidden.is_contiguous()
         or (pre_quant is None and not supports_swiglu_mx_quant())
@@ -78,20 +76,7 @@ def forward_glm53_flash_fused_mx_mlp(capture, mlp, hidden, *, extracted=None, pr
         gate_up = mxfp8_projection(x_q, w_gu, x_s, s_gu, torch.bfloat16)
     else:
         gate_up = mx_linear(hidden, w_gu, s_gu)
-    try:
-        act_q, act_s = record_swiglu_mx_quant(capture, gate_up, clamp_limit=float(mlp.swiglu_limit))
-    except UnsupportedNativeCapture:
-        import torch_npu
-
-        activated = torch_npu.npu_clipped_swiglu(
-            gate_up,
-            dim=-1,
-            alpha=1.0,
-            limit=float(mlp.swiglu_limit),
-            bias=0.0,
-            interleaved=False,
-        )
-        return mx_linear(activated, w_dn, s_dn)
+    act_q, act_s = record_swiglu_mx_quant(capture, gate_up, clamp_limit=float(mlp.swiglu_limit))
     return mxfp8_projection(act_q, w_dn, act_s, s_dn, torch.bfloat16)
 
 
@@ -137,17 +122,31 @@ def _finalize_routed_experts(routed, weights, inverse, ids, shared, scale):
 
 def _grouped_projections(core, quant_info, expanded, scale, groups, group_list_type, *, sgq=False, expert_capture=None):
     # Run W13 -> ClippedSwiGLU(+MX) -> W2 via validated MXFP8 expert kernels, supporting both sparse pair tables (2) and count tables (1).
-    layer = core.config.layer
-    gate_up = None
-    if expert_capture is not None:
-        from sgl_npu_mega.operators.ascendc.mx_ops import try_project
+    # Fuse all 3 stages into the zero-barrier single MIX kernel on measured net-win windows:
+    #   - sparse Verify (group_list_type==2, 32 <= routes <= 64: BS=1 MTP=3/5/7)
+    #   - dense high-load Verify (group_list_type==1, 256 < routes <= 1024: BS=8/16)
+    # Very small sparse batches (routes<=24) and BS=4 dense (routes<=256) remain on 3-op to prevent regression.
+    routes = expanded.size(0)
+    use_fused_mlp = (
+        expert_capture is not None
+        and ((group_list_type == 2 and 32 <= routes <= 64)
+             or (group_list_type == 1 and 256 < routes <= 1024))
+    )
+    if use_fused_mlp:
+        from sgl_npu_mega.operators.ascendc.mx_ops import try_grouped_mlp
 
-        gate_up = try_project(expert_capture, expanded, scale, quant_info.w13_weight, quant_info.w13_weight_scale, groups)
-    if gate_up is None:
-        gate_up = layer.w13_kernel.apply(
-            quant_info, expanded, groups, pertoken_scale=scale, output_dtype=torch.bfloat16,
-            weight_prefix="w13", group_list_type=group_list_type,
+        fused = try_grouped_mlp(
+            expert_capture, expanded, scale,
+            quant_info.w13_weight, quant_info.w13_weight_scale,
+            quant_info.w2_weight, quant_info.w2_weight_scale, groups,
         )
+        if fused is not None:
+            return fused
+    layer = core.config.layer
+    gate_up = layer.w13_kernel.apply(
+        quant_info, expanded, groups, pertoken_scale=scale, output_dtype=torch.bfloat16,
+        weight_prefix="w13", group_list_type=group_list_type,
+    )
     activation = None
     if sgq:
         from sgl_npu_mega.operators.ascendc.mx_ops import try_clipped_swiglu_mx
@@ -157,10 +156,6 @@ def _grouped_projections(core, quant_info, expanded, scale, groups, group_list_t
         counts = groups if group_list_type == 1 else _activation_rows(expanded.device, expanded.size(0))
         activation = core.activation._apply_activation(gate_up, group_list=counts, group_list_type=1)
     hidden, scale = activation
-    if expert_capture is not None:
-        down = try_project(expert_capture, hidden, scale, quant_info.w2_weight, quant_info.w2_weight_scale, groups)
-        if down is not None:
-            return down
     return layer.w2_kernel.apply(
         quant_info, hidden, groups, pertoken_scale=scale, output_dtype=torch.bfloat16,
         weight_prefix="w2", group_list_type=group_list_type,
@@ -211,6 +206,23 @@ def clear_activation_rows_cache() -> None:
     _cached_activation_rows.cache_clear()
 
 
+class DeferredMoeFinalize(NamedTuple):
+    """Verify/Draft 稀疏 MoE 延迟 Finalize 载荷，供下游融合 P2P 核在 UB 内直接完成加权归约。"""
+
+    routed: torch.Tensor
+    shared: torch.Tensor
+    topk_weights: torch.Tensor
+    inverse: torch.Tensor
+    topk_ids: torch.Tensor
+
+    def finalize(self) -> torch.Tensor:
+        return torch.ops.npu.npu_moe_finalize_routing(
+            self.routed, skip1=self.shared, skip2=None, bias=None,
+            scales=self.topk_weights, expanded_src_to_dst_row=self.inverse,
+            export_for_source_row=self.topk_ids, drop_pad_mode=2,
+        )
+
+
 class Glm53FlashLocalMoE:
     """Execute local expert compute over read-only borrowed host MoE weights; outer Decoder handles TP reduction."""
 
@@ -257,7 +269,7 @@ class Glm53FlashLocalMoE:
         return self.moe._forward_shared_experts(hidden)
 
     def _forward_fused_finalize(self, hidden, *, capture, allow_direct=True, allow_sparse=False, draft=False,
-                                rms_quant=None, small_ops=False):
+                                rms_quant=None, small_ops=False, defer_finalize=False, allow_fused_mlp=False, after_topk=None):
         """Fold routed_scaling_factor into MoeGatingTopK and fuse shared_experts via MoeFinalizeRoutingV2 skip1."""
         moe = self.moe
         scale, gate, topk, experts = (getattr(moe, n, None) for n in ("routed_scaling_factor", "gate", "topk", "experts"))
@@ -269,15 +281,13 @@ class Glm53FlashLocalMoE:
             or getattr(experts, "_dwdp_bound", False) or getattr(experts, "moe_ep_size", 1) != 1
         ):
             return None
+        from bladert.graph.capture import UnsupportedNativeCapture
         from sglang.srt.hardware_backend.npu.moe import standard_dispatch as ascend_dispatch
-        from sglang.srt.hardware_backend.npu.moe.routing import npu_moe_init_routing
-        from sglang.srt.layers.moe.moe_runner.ascend import AscendQuantInfo, AscendRunnerInput
+        from sglang.srt.layers.moe.moe_runner.ascend import AscendQuantInfo
         from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
         from sglang.srt.layers.moe.topk import routing_simulation_enabled
 
         if routing_simulation_enabled() or type(getattr(experts, "dispatcher", None)) is not StandardDispatcher:
-            return None
-        if any(getattr(experts.dispatcher, n, None) for n in ("_pre_dispatch_hooks", "_post_dispatch_hooks", "_pre_combine_hooks", "_post_combine_hooks")):
             return None
         runner = getattr(getattr(experts, "quant_method", None), "runner", None)
         runner_core = getattr(runner, "runner_core", None)
@@ -285,31 +295,16 @@ class Glm53FlashLocalMoE:
             return None
         quant_mode, tp_all_gather, group_list_type = ascend_dispatch.get_routing(experts)
         bias = topk_cfg.correction_bias
-        if tp_all_gather or bias is None:
-            return None
-
         num_experts = experts.moe_runner_config.num_experts
+        if tp_all_gather or bias is None or quant_mode != 3 or group_list_type != 1 or num_experts != ModelArgsGLM5_3Flash.n_routed_experts:
+            return None
         bias = self._correction_bias_fp32 if (self._correction_bias_fp32 is not None and self._correction_bias_fp32.device == bias.device) else cast_tensor(bias, torch.float32)
-        direct = shared = shared_quant = routed_quant = None
-        can_direct_base = (
-            allow_direct and capture is not None and quant_mode == 3 and group_list_type == 1
-            and num_experts == ModelArgsGLM5_3Flash.n_routed_experts
-            and bias.shape == (num_experts,) and bias.dtype == torch.float32
-            and bias.device == hidden.device and bias.is_contiguous()
-        )
+        shared = shared_quant = routed_quant = None
         use_dual = (
-            can_direct_base and rms_quant is not None and self.supports_shared_mx
+            allow_direct and rms_quant is not None and self.supports_shared_mx
             and hidden.ndim == 2 and 1 <= hidden.shape[0] <= 128 and hidden.shape[1] == 4096
         )
-        if use_dual and 1 < hidden.shape[0] <= 64:
-            # For 2..64 rows (BS=1..8 Verify across MTP=1..7 and BS>=2 Draft), launch shared_experts early to overlap with routing;
-            # keep original order for single-row BS=1 Draft (rows=1) to avoid scheduling contention.
-            shared_quant, routed_quant = self._dual_inputs(rms_quant)
-            shared = self._forward_shared(capture, hidden, pre_quant=shared_quant)
-        router_logits = _router_logits(
-            gate, hidden, num_experts, bf16_output=draft or hidden.shape[0] >= 96
-        )
-        # TP8 Verify at 65..128 rows (e.g. BS=12/16 across MTP=4..7) overlaps the shared MLP with TopK and routing.
+        router_logits = _router_logits(gate, hidden, num_experts, bf16_output=draft or hidden.shape[0] >= 96)
         if use_dual and not draft and hidden.shape[0] > 64:
             shared_quant, routed_quant = self._dual_inputs(rms_quant)
             shared = self._forward_shared(capture, hidden, pre_quant=shared_quant)
@@ -320,74 +315,55 @@ class Glm53FlashLocalMoE:
             group_select_mode=1 if use_grouped else 0, renorm=0, norm_type=1, out_flag=False,
             routed_scaling_factor=1.0 if draft else float(scale), eps=1e-20,
         )
-        if can_direct_base and 0 < topk_ids.numel() <= 1024 and topk_ids.shape == (hidden.shape[0], 8):
-            def prepare_dual():
-                nonlocal shared_quant
-                shared_quant, rq = self._dual_inputs(rms_quant)
-                return rq
+        if after_topk is not None:
+            after_topk()
+        if use_dual and 1 <= hidden.shape[0] <= 64:
+            shared_quant, routed_quant = self._dual_inputs(rms_quant)
+            shared = self._forward_shared(capture, hidden, pre_quant=shared_quant)
+        from sgl_npu_mega.operators.ascendc.moe_init_routing import SHARE_ROWS_KERNEL_MAX_ROUTES, try_direct_route
 
-            if routed_quant is not None:
-                options = {"pre_quant": (lambda q=routed_quant: q)}
-            else:
-                options = {"pre_quant": prepare_dual} if use_dual else {}
-            if (allow_sparse and moe.tp_size == 8 and num_experts == 288
-                    and _can_fuse_routing(runner_core, hidden)):
-                options["sparse_groups"] = True
-            from sgl_npu_mega.operators.ascendc.moe_init_routing import SHARE_ROWS_KERNEL_MAX_ROUTES, try_direct_route
-
-            direct = try_direct_route(
-                hidden, topk_ids, num_experts, capture,
-                share_rows=True, max_routes=SHARE_ROWS_KERNEL_MAX_ROUTES, **options,
-            )
-        pairs = None
-        if direct is not None:
-            expanded, inverse, groups, expanded_scale = direct
-            if options.get("sparse_groups") and groups.shape == (288, 2):
-                pairs, counts = groups, None
-            else:
-                counts = groups
-        else:
-            routed = npu_moe_init_routing(hidden, topk_ids, num_experts, quant_mode=quant_mode, active_num=topk_ids.numel())
-            expanded, inverse, counts, expanded_scale = (
-                routed.hidden_states, routed.expanded_row_idx, routed.expert_tokens, routed.scale,
-            )
-        # Keep the conservative launch order for other large shapes.
+        options = {"pre_quant": (lambda q=routed_quant: q)} if routed_quant is not None else {}
+        if allow_sparse and moe.tp_size == 8 and _can_fuse_routing(runner_core, hidden):
+            options["sparse_groups"] = True
+        direct = (
+            try_direct_route(hidden, topk_ids, num_experts, capture, share_rows=True, max_routes=SHARE_ROWS_KERNEL_MAX_ROUTES, **options)
+            if (allow_direct and 0 < topk_ids.numel() <= 1024 and topk_ids.shape == (hidden.shape[0], 8)) else None
+        )
+        if direct is None:
+            raise UnsupportedNativeCapture("GLM-5.3-Flash static MoE requires fused direct routing kernel")
+        expanded, inverse, groups, expanded_scale = direct
+        pairs = groups if (options.get("sparse_groups") and groups.shape == (288, 2)) else None
         if shared is None:
-            shared = (self._forward_shared(capture, hidden) if shared_quant is None
-                      else self._forward_shared(capture, hidden, pre_quant=shared_quant))
-        if not isinstance(shared, torch.Tensor) or shared.dtype != torch.bfloat16 or shared.shape != hidden.shape:
-            raise ValueError("GLM-5.3-Flash shared_experts output mismatch in overlap MoE path")
+            shared = self._forward_shared(capture, hidden, pre_quant=shared_quant)
         quant_info = AscendQuantInfo(
             w13_weight=experts.w13_weight, w2_weight=experts.w2_weight,
             w13_weight_scale=experts.w13_weight_scale, w2_weight_scale=experts.w2_weight_scale,
             **{k: getattr(experts, k, None) for k in ("w13_weight_offset", "w2_weight_offset", "w13_scale_bias", "w2_scale_bias", "w2_weight_bias")},
         )
-        routed_hidden = None
+        use_expert_cap = (not draft) or allow_fused_mlp
         if pairs is not None:
             routed_hidden = _grouped_projections(
                 runner_core, quant_info, expanded, expanded_scale, pairs, 2, sgq=small_ops or not draft,
-                expert_capture=capture if not draft and 8 <= expanded.size(0) <= 64 else None,
+                expert_capture=capture if use_expert_cap and 8 <= expanded.size(0) <= 64 else None,
             )
-        elif (group_list_type == 1 and getattr(moe, "tp_size", None) == 8
-              and isinstance(expanded, torch.Tensor) and _sparse_core_supported(runner_core)):
+        elif moe.tp_size == 8 and _sparse_core_supported(runner_core):
             routes = expanded.size(0)
-            if not draft and 512 < routes <= 1024 and expanded.shape == (routes, 4096):
+            if 512 < routes <= 1024:
                 routed_hidden = _grouped_projections(
-                    runner_core, quant_info, expanded, expanded_scale, counts, 1, expert_capture=capture,
+                    runner_core, quant_info, expanded, expanded_scale, groups, 1,
+                    expert_capture=capture if use_expert_cap else None,
                 )
-            elif routes <= 512:
-                # Fused ClippedSwiGLU+MX remains faster through routes<=512 (covering BS=4/8 across MTP=3/5/7);
-                # native activation handles larger routes (768/1024).
+            else:
                 routed_hidden = _grouped_projections(
-                    runner_core, quant_info, expanded, expanded_scale, counts, 1, sgq=True,
-                    expert_capture=capture if not draft and direct is not None and 64 < routes <= 512 else None,
+                    runner_core, quant_info, expanded, expanded_scale, groups, 1, sgq=True,
+                    expert_capture=capture if use_expert_cap and 64 < routes <= 512 else None,
                 )
-        if routed_hidden is None:
-            runner_input = AscendRunnerInput(
-                hidden_states=expanded, hidden_states_scale=expanded_scale,
-                expert_tokens=counts, group_list_type=group_list_type,
+        else:
+            raise UnsupportedNativeCapture("GLM-5.3-Flash static MoE requires TP8 Ascend MXFP8 expert kernels")
+        if defer_finalize:
+            return DeferredMoeFinalize(
+                routed_hidden.contiguous(), shared.contiguous(), topk_weights.contiguous(), inverse.contiguous(), topk_ids,
             )
-            routed_hidden = runner_core.run(runner_input, quant_info, {}).hidden_states
         if draft:
             return _finalize_routed_experts(
                 routed_hidden, topk_weights, inverse, topk_ids, shared, scale,
@@ -399,7 +375,7 @@ class Glm53FlashLocalMoE:
         )
 
     def __call__(self, hidden, *, allow_direct=True, allow_sparse=False, draft=False,
-                 rms_quant=None, small_ops=False):
+                 rms_quant=None, small_ops=False, defer_finalize=False, allow_fused_mlp=False, after_topk=None):
         if hidden.ndim != 2 or not 1 <= hidden.shape[0] <= self.max_rows or hidden.shape[1] != ModelArgsGLM5_3Flash.hidden_size or hidden.dtype != torch.bfloat16 or hidden.device != self.device:
             raise ValueError("GLM-5.3-Flash local MoE received an incompatible BF16 token batch")
         try:
@@ -410,11 +386,14 @@ class Glm53FlashLocalMoE:
         if capture is not None and hidden.device.type == "npu":
             if (fused := self._forward_fused_finalize(
                 hidden, capture=capture, allow_direct=allow_direct, allow_sparse=allow_sparse, draft=draft,
-                rms_quant=rms_quant, small_ops=small_ops,
+                rms_quant=rms_quant, small_ops=small_ops, defer_finalize=defer_finalize, allow_fused_mlp=allow_fused_mlp,
+                after_topk=after_topk,
             )) is not None:
                 return fused
-        gate_and_topk = getattr(self.moe, "_gate_and_topk", None) or self.moe.gate_and_topk
-        return self.moe.experts(hidden, gate_and_topk(hidden, None, None, False)) * self.moe.routed_scaling_factor + self._forward_shared(capture, hidden)
+            from bladert.graph.capture import UnsupportedNativeCapture
+
+            raise UnsupportedNativeCapture("GLM-5.3-Flash static MoE capture requires fused Ascend finalize path")
+        return self.moe.experts(hidden, self.moe.gate_and_topk(hidden, None, None, False)) * self.moe.routed_scaling_factor + self._forward_shared(capture, hidden)
 
 
 def dense_rms_mx_quant_core_num(rows: int, device=None, *, vector_cores: int | None = None) -> int | None:

@@ -32,6 +32,9 @@ def _device_toolchain(cann, source=None):
     includes = [sdk, sdk / 'impl', sdk / 'interface', sdk / 'lib', sdk / 'tiling',
                 cann / 'include', cann / f'{arch}/include']
     if source is not None:
+        common = source.parents[1] / 'ascendc/src/common'
+        if common.is_dir():
+            includes.insert(0, common)
         includes.insert(0, source)
     device_flags = [str(compiler / 'ccec'), '-O2', '-xcce', '-std=c++17',
                     '--cce-aicore-only', '--cce-aicore-arch=dav-c310-vec', '--cce-auto-sync=off',
@@ -172,16 +175,21 @@ def _hash_commands(digest, units, links, work=None):
         digest.update(('L:' + '\0'.join(normalize(a) for a in command) + '\n').encode())
 
 
-def _fast_cache_key(cann, source, templates, sdk_objects, units, links, *, work=None, extra_tools=()):
+def _fast_cache_key(
+    cann, source, templates, sdk_objects, units, links, *, work=None, extra_tools=(),
+    include_host: bool = True, extra_headers=(),
+):
     digest = hashlib.sha256(f'{cann}:{_arch_prefix()}'.encode())
     watched = (
         set(templates)
-        | {source / f'{name}.cpp' for name in ('tiling', 'mc2_resource', 'replay_service', 'p2p_ipc')}
-        | {p for p in (source / 'p2p_mhc_post_common.h',) if p.is_file()}
         | {Path(__file__)}
         | set(sdk_objects)
+        | {p for p in extra_headers if p.is_file()}
         | {p for p in (cann / 'compiler/version.info', cann / 'opp/version.info') if p.is_file()}
     )
+    if include_host:
+        watched |= {source / f'{name}.cpp' for name in ('tiling', 'mc2_resource', 'replay_service', 'p2p_ipc')}
+        watched |= {p for p in (source / 'p2p_channel_layout.h', source / 'p2p_mhc_post_common.h') if p.is_file()}
     for path in sorted(watched):
         digest.update(str(path).encode())
         digest.update(b'\0')
@@ -368,6 +376,10 @@ def _build_single_p2p_binary(home, cann, *, template_name, cache_subdir, bin_nam
     _, _, compiler, device_flags = _device_toolchain(cann, source)
     compile_flags = [*device_flags, *extra_flags]
     stem = Path(bin_name).stem
+    extra_headers = [source / 'p2p_channel_layout.h', source / 'p2p_mhc_post_common.h']
+    if template_name == 'p2p_allreduce_add_rms.cpp.in' or any('MK_FUSE_MHC_SINKHORN' in f for f in extra_flags):
+        common_dir = source.parents[1] / 'ascendc/src/common'
+        extra_headers.extend((source / 'p2p_mhc_sinkhorn_tail.h', common_dir / 'mx_quant.h', common_dir / 'mhc_reduce.h'))
     with tempfile.TemporaryDirectory(prefix=f'{label.lower()}-', dir=cache) as temporary:
         work = Path(temporary)
         raw = template_path.read_bytes()
@@ -377,7 +389,10 @@ def _build_single_p2p_binary(home, cann, *, template_name, cache_subdir, bin_nam
                 '--no-undefined', str(obj), '-o', str(work / bin_name)]
         templates = {template_path: raw}
         units, links = [(compile_flags, unit, obj)], [link]
-        fast_key = _fast_cache_key(cann, source, templates, (), units, links, work=work)
+        fast_key = _fast_cache_key(
+            cann, source, templates, (), units, links,
+            work=work, include_host=False, extra_headers=extra_headers,
+        )
         cached_root = _lookup_fast_cache(cache, fast_key, (bin_name,))
         if cached_root is not None:
             return cached_root / bin_name
@@ -394,8 +409,23 @@ _P2P_BINARY_SPECS = {
     'twoshot': ('p2p_allreduce_twoshot.cpp.in', 'native_hccl_twoshot', 'p2p_allreduce_push_twoshot_bfloat16.bin', 'TwoShot', ()),
     'mhc_post': ('p2p_allreduce.cpp.in', 'native_hccl_mhc_post', 'p2p_allreduce_mhc_post_bfloat16.bin', 'OneShotMhcPost', ('-DMK_FUSE_MHC_POST',)),
     'mhc_row': ('p2p_allreduce.cpp.in', 'native_hccl_mhc_row', 'p2p_allreduce_mhc_row_bfloat16.bin', 'OneShotMhcPost', ('-DMK_FUSE_MHC_POST', '-DMK_MHC_ROW_ALIGN')),
-    'mhc_row_pre4': ('p2p_allreduce.cpp.in', 'native_hccl_mhc_row_pre4', 'p2p_allreduce_mhc_row_pre4_bfloat16.bin', 'OneShotMhcPost', ('-DMK_FUSE_MHC_POST', '-DMK_MHC_ROW_ALIGN', '-DMK_FUSE_MHC_PRE4')),
     'twoshot_mhc_post': ('p2p_allreduce_twoshot.cpp.in', 'native_hccl_twoshot_mhc_post', 'p2p_allreduce_push_twoshot_mhc_post_bfloat16.bin', 'TwoShotMhcPost', ('-DMK_FUSE_MHC_POST',)),
+    'mhc_row_moe': ('p2p_allreduce.cpp.in', 'native_hccl_mhc_row_moe', 'p2p_allreduce_mhc_row_moe_bfloat16.bin', 'OneShotMhcPostMoe', ('-DMK_FUSE_MHC_POST', '-DMK_MHC_ROW_ALIGN', '-DMK_FUSE_MOE_FINALIZE')),
+    'twoshot_mhc_post_moe': ('p2p_allreduce_twoshot.cpp.in', 'native_hccl_twoshot_mhc_post_moe', 'p2p_allreduce_push_twoshot_mhc_post_moe_bfloat16.bin', 'TwoShotMhcPostMoe', ('-DMK_FUSE_MHC_POST', '-DMK_FUSE_MOE_FINALIZE')),
+    **{
+        f"mhc_row_pre4{'_moe' if fm else ''}_{tm}": (
+            'p2p_allreduce.cpp.in',
+            f"native_hccl_mhc_row_pre4{'_moe' if fm else ''}_{tm}",
+            f"p2p_allreduce_mhc_row_pre4{'_moe' if fm else ''}_{tm}_bfloat16.bin",
+            f"OneShotMhcRowPre4{'Moe' if fm else ''}{tm.capitalize()}",
+            ('-DMK_FUSE_MHC_POST', '-DMK_MHC_ROW_ALIGN', '-DMK_FUSE_MHC_PRE4',
+             *(['-DMK_FUSE_MOE_FINALIZE'] if fm else []), f'-DMK_FUSE_MHC_SINKHORN={sid}'),
+        )
+        for fm, tm, sid in ((False, 'rms', 1), (True, 'rms', 1), (False, 'smx', 2), (True, 'smx', 2), (False, 'dmx', 3))
+    },
+    'vocab_ag_fp32': ('p2p_vocab_allgather_fp32.cpp.in', 'native_hccl_vocab_ag_fp32', 'p2p_vocab_allgather_fp32.bin', 'P2PVocabAllGatherFp32', ()),
+    'add_rms_dmx': ('p2p_allreduce_add_rms.cpp.in', 'native_hccl_add_rms_dmx', 'p2p_allreduce_add_rms_dmx_bfloat16.bin', 'OneShotAddRmsDmx', ()),
+    'moe_add_rms_smx': ('p2p_allreduce_add_rms.cpp.in', 'native_hccl_moe_add_rms_smx', 'p2p_allreduce_moe_add_rms_smx_bfloat16.bin', 'OneShotMoeAddRmsSmx', ('-DMK_FUSE_DRAFT_MOE',)),
 }
 
 
@@ -408,8 +438,13 @@ def _build_p2p_spec(home, cann, spec_key):
 
 
 def build_p2p_top1(home, cann):
-    """Build and cache the standalone 8-rank top-1 selection binary during draft graph warmup."""
+    """Build and cache the standalone 8-rank top-1 selection binary during graph warmup."""
     return _build_p2p_spec(home, cann, 'top1')
+
+
+def build_p2p_vocab_allgather_fp32(home, cann):
+    """编译并缓存 64-AIV 纯 P2P 词表 AllGather + 转置 + FP32 融合核二进制。"""
+    return _build_p2p_spec(home, cann, 'vocab_ag_fp32')
 
 
 def build_p2p_twoshot(home, cann):
@@ -417,12 +452,33 @@ def build_p2p_twoshot(home, cann):
     return _build_p2p_spec(home, cann, 'twoshot')
 
 
-def build_p2p_mhc_post(home, cann, *, row_align=False, fuse_pre4=False):
-    """Build and cache the fused OneShot P2P AllReduce + MhcPost (+ optional Pre4) device binary."""
-    spec = 'mhc_row_pre4' if (row_align and fuse_pre4) else ('mhc_row' if row_align else 'mhc_post')
+def build_p2p_mhc_post(home, cann, *, row_align=False, fuse_pre4=False, fuse_moe=False, sinkhorn_tail=None):
+    """编译并缓存 OneShot P2P AllReduce + MhcPost（可选融合 MoE Finalize 及 Pre4+Sinkhorn 尾融合）设备二进制。"""
+    if fuse_pre4 or sinkhorn_tail is not None:
+        if not (row_align and fuse_pre4 and sinkhorn_tail in ('rms', 'smx', 'dmx')) or (fuse_moe and sinkhorn_tail == 'dmx'):
+            raise ValueError(
+                f'Unsupported sinkhorn_tail={sinkhorn_tail!r} for row_align={row_align}, fuse_pre4={fuse_pre4}, fuse_moe={fuse_moe}'
+            )
+        spec = f"mhc_row_pre4{'_moe' if fuse_moe else ''}_{sinkhorn_tail}"
+    else:
+        if fuse_moe and not row_align:
+            raise ValueError('OneShot non-row-aligned mhc_post does not support fuse_moe')
+        base = 'mhc_row' if row_align else 'mhc_post'
+        spec = f'{base}_moe' if fuse_moe else base
     return _build_p2p_spec(home, cann, spec)
 
 
-def build_p2p_twoshot_mhc_post(home, cann):
-    """Build and cache the fused Direct-Push TwoShot P2P AllReduce + MhcPost device binary."""
-    return _build_p2p_spec(home, cann, 'twoshot_mhc_post')
+def build_p2p_twoshot_mhc_post(home, cann, *, fuse_moe=False):
+    """编译并缓存 Direct-Push TwoShot P2P AllReduce + MhcPost（可选融合 MoE Finalize）设备二进制。"""
+    return _build_p2p_spec(home, cann, 'twoshot_mhc_post_moe' if fuse_moe else 'twoshot_mhc_post')
+
+
+def build_p2p_add_rms(home, cann, *, fuse_moe=False, tail_mode='dmx'):
+    """编译并缓存面向 1..8 行 Draft 的 OneShot P2P AllReduce + Add + RMSNorm (+ MXFP8 / MoE Finalize) 二进制。"""
+    key = {
+        (False, 'dmx'): 'add_rms_dmx',
+        (True, 'smx'): 'moe_add_rms_smx',
+    }.get((bool(fuse_moe), tail_mode))
+    if key is None:
+        raise ValueError(f'Unsupported p2p_add_rms combination: fuse_moe={fuse_moe!r}, tail_mode={tail_mode!r}')
+    return _build_p2p_spec(home, cann, key)

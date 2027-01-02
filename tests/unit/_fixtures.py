@@ -111,3 +111,76 @@ def make_server_cfg(**overrides):
     )
     base.update(overrides)
     return NS(**base)
+
+
+def _tensor_spec(tensor):
+    if tensor is None:
+        return None
+    return (
+        tensor.data_ptr(), tuple(tensor.shape), tuple(tensor.stride()),
+        tensor.dtype, tensor.device, tensor.storage_offset(),
+    )
+
+
+def _tensor_spec_matches(tensor, spec) -> bool:
+    if spec is None:
+        return tensor is None
+    return tensor is not None and _tensor_spec(tensor) == spec
+
+
+class FakeAttrGuard:
+    """CPU-side stand-in for C++ TensorAttrGuard in unit tests."""
+
+    def __init__(self, entries):
+        self.expected = [(idx, name, _tensor_spec(t)) for idx, name, t in entries]
+        self.owners = None
+
+    def check_tuple(self, owners) -> int:
+        self.owners = owners
+        return int(all(_tensor_spec_matches(getattr(owners[i], a, None), s) for i, a, s in self.expected))
+
+
+def make_layout_guard(tensors, *, on_check=None):
+    """CPU-side stand-in for C++ TensorLayoutGuard supporting check_layout/check_many/check_bound."""
+    specs = tuple(_tensor_spec(t) for t in tensors)
+    shapes = tuple((t.shape, t.stride(), t.dtype, t.device) for t in tensors)
+    storages = tuple(t.untyped_storage() for t in tensors)
+
+    def check_many(live) -> int:
+        if on_check is not None:
+            on_check(live)
+        return int(len(live) == len(specs) and all(_tensor_spec_matches(t, s) for t, s in zip(live, specs, strict=True)))
+
+    def check_bound(live, refs) -> int:
+        return int(all(
+            t is ref and _tensor_spec_matches(t, s) and t.untyped_storage() is st
+            for t, ref, s, st in zip(live, refs, specs, storages, strict=True)
+        ))
+
+    def check_layout(live) -> bool:
+        return tuple((t.shape, t.stride(), t.dtype, t.device) for t in live) == shapes
+
+    return NS(check_many=check_many, check_bound=check_bound, check_layout=check_layout)
+
+
+def make_flash_draft_batch(bs: int, steps: int = 5, *, padding: int = 0, hidden_size: int = 4096, carry_w: int = 2051, **overrides):
+    """Construct a minimal GLM-5.3-Flash draft ForwardBatch stub."""
+    import torch
+
+    base = dict(
+        batch_size=bs, num_padding=padding, attn_cp_metadata=None, out_cache_loc_is_physical=True,
+        forward_mode=NS(is_decode=lambda: True, is_idle=lambda: False),
+        positions=torch.arange(bs, dtype=torch.int64),
+        out_cache_loc=torch.arange(bs * steps, dtype=torch.int64),
+        req_pool_indices=torch.arange(bs, dtype=torch.int32),
+        seq_lens=torch.full((bs,), 16, dtype=torch.int32),
+        seq_lens_cpu=[16] * bs,
+        spec_info=NS(
+            topk_index=torch.zeros(bs, 1, dtype=torch.int64),
+            hidden_states=torch.zeros(bs, hidden_size, dtype=torch.bfloat16),
+            dsa_topk_indices=torch.full((bs, carry_w), -1, dtype=torch.int32),
+            accept_length=None,
+        ),
+    )
+    base.update(overrides)
+    return NS(**base)

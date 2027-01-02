@@ -143,8 +143,9 @@ def record_p2p_top1(group, provider, kernel, capture, scores, ids):
 
 def try_record_all_reduce_mhc_post(
     capture, source, residual, h_res, h_post, group_name: str, *, row_align=False, next_phi=None,
+    moe_finalize=None, sinkhorn_tail=None,
 ):
-    """Record fused P2P AllReduce + MhcPost (+ optional Pre4 partials) if active P2P supports it, else None."""
+    """在当前 P2P 通道支持时录制融合的（可选 MoE Finalize +）P2P AllReduce + MhcPost（+ Pre4 + Sinkhorn 尾融合）算子，否则返回 None。"""
     if capture is None or group_name is None or source.device.type != "npu":
         return None
     try:
@@ -153,10 +154,49 @@ def try_record_all_reduce_mhc_post(
             return None
         kernel = provider.prepare_all_reduce_mhc_post(
             source, residual, h_res, h_post, group, row_align=row_align, next_phi=next_phi,
+            moe_finalize=moe_finalize, sinkhorn_tail=sinkhorn_tail,
         )
         multi = len(kernel.outputs) > 1
-        label = "AllReduceMhcPostPre4" if multi else "AllReduceMhcPost"
+        prefix = "MoeFinalize" if moe_finalize is not None else ""
+        suffix = f"Sinkhorn{sinkhorn_tail[0].capitalize()}" if sinkhorn_tail is not None else ""
+        label = f"{prefix}AllReduceMhcPostPre4{suffix}" if multi else f"{prefix}AllReduceMhcPost"
         return _emit_collective_node(capture, label, source.device, group, provider, kernel, return_all=multi)
+    except (NotImplementedError, UnsupportedNativeCapture):
+        return None
+
+
+def try_record_all_reduce_add_rms(
+    capture, source, residual, gamma, eps: float, group_name: str, *, moe_finalize=None, tail_mode: str = "rms",
+):
+    """在当前 OneShot P2P 通道支持时录制融合 AllReduce + Residual Add + RMSNorm (+ MXFP8 / MoE Finalize) 算子，否则返回 None。"""
+    if capture is None or group_name is None or source.device.type != "npu":
+        return None
+    try:
+        group, provider = _resolve_provider(source, group_name)
+        if provider is None:
+            return None
+        kernel = provider.prepare_all_reduce_add_rms(
+            source, residual, gamma, eps, group, moe_finalize=moe_finalize, tail_mode=tail_mode,
+        )
+        multi = len(kernel.outputs) > 1
+        prefix = "MoeFinalize" if moe_finalize is not None else ""
+        suffix = {"rms": "", "smx": "Smx", "dmx": "Dmx"}[tail_mode]
+        label = f"{prefix}AllReduceAddRms{suffix}"
+        return _emit_collective_node(capture, label, source.device, group, provider, kernel, return_all=multi)
+    except (NotImplementedError, UnsupportedNativeCapture):
+        return None
+
+
+def try_record_p2p_vocab_allgather_fp32(capture, local_logits, group_name: str):
+    """在当前 OneShot P2P 通道支持时录制 64-AIV 纯 P2P 词表 AllGather + 转置 + FP32 融合核，否则返回 None。"""
+    if capture is None or group_name is None or local_logits.device.type != "npu":
+        return None
+    try:
+        group, provider = _resolve_provider(local_logits, group_name)
+        if provider is None:
+            return None
+        kernel = provider.prepare_p2p_vocab_allgather_fp32(local_logits, group)
+        return _emit_collective_node(capture, "P2PVocabAllGatherFp32", local_logits.device, group, provider, kernel)
     except (NotImplementedError, UnsupportedNativeCapture):
         return None
 

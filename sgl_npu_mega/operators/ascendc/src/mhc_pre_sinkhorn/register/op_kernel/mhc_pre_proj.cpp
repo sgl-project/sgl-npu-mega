@@ -70,9 +70,48 @@ __simd_callee__ inline void Dot1Row(__ubuf__ float *rx, __ubuf__ float *phiRow, 
     Reg::DataCopy<float, Reg::StoreDist::DIST_FIRST_ELEMENT_B32>(dst, res, first);
 }
 
+__simd_callee__ inline void ResidentPost(__ubuf__ float *x, __ubuf__ float *phi,
+                                       __ubuf__ float *out, Reg::MaskReg &all, Reg::MaskReg &first)
+{
+    // Reuse each group of three K256 inputs for all 20 projection rows.
+    constexpr uint16_t R = 3;
+    for (uint16_t base = 0; base < 6; base += R) {
+        F rx[R][4];
+#pragma unroll
+        for (uint16_t row = 0; row < R; ++row) {
+#pragma unroll
+            for (uint16_t i = 0; i < 4; ++i) {
+                Reg::LoadAlign(rx[row][i], x + (base + row) * 256U + i * 64U);
+            }
+        }
+        for (uint16_t j = 0; j < 20; ++j) {
+            F acc[R], p;
+#pragma unroll
+            for (uint16_t i = 0; i < 4; ++i) {
+                Reg::LoadAlign(p, phi + j * 256U + i * 64U);
+#pragma unroll
+                for (uint16_t row = 0; row < R; ++row) {
+                    if (i == 0) {
+                        Reg::Mul(acc[row], rx[row][i], p, all);
+                    } else {
+                        Reg::Mula(acc[row], rx[row][i], p, all);
+                    }
+                }
+            }
+#pragma unroll
+            for (uint16_t row = 0; row < R; ++row) {
+                F sum;
+                Reg::ReduceSum(sum, acc[row], all);
+                Reg::DataCopy<float, Reg::StoreDist::DIST_FIRST_ELEMENT_B32>(
+                    out + (base + row) * 32U + j + 4U, sum, first);
+            }
+        }
+    }
+}
+
 // Batch-convert xBf -> xFp and accumulate squared sums first, then loop over phi row j outer / v inner to share pv loads across rows;
 // supports full 24 rows, hot-path Pre4 (phiStart=0, phiRows=4, stride=8, 6x less traffic), and side-path Post20 (phiStart=4, phiRows=20, stride=32).
-template<uint16_t Vecs>
+template<uint16_t Vecs, bool PostSix = false>
 __simd_vf__ inline void ProjectChunk(__ubuf__ BF *xBf, __ubuf__ float *xFp, __ubuf__ float *phi,
                                      __ubuf__ float *out, uint32_t curRows,
                                      uint32_t phiStart, uint32_t phiRows, uint32_t outStride, uint32_t sqIdx)
@@ -110,6 +149,12 @@ __simd_vf__ inline void ProjectChunk(__ubuf__ BF *xBf, __ubuf__ float *xFp, __ub
         Reg::DataCopy<float, Reg::StoreDist::DIST_FIRST_ELEMENT_B32>(out + r * outStride + sqIdx, sqSum, first);
     }
     Reg::LocalMemBar<Reg::MemType::VEC_STORE, Reg::MemType::VEC_LOAD>();
+
+    if constexpr (PostSix) {
+        static_assert(Vecs == 4, "Post20 requires K256 slices");
+        ResidentPost(xFp, phi, out, all, first);
+        return;
+    }
 
     for (uint32_t j = 0; j < phiRows; ++j) {
         __ubuf__ float *phiRow = phi + j * K;
@@ -188,8 +233,13 @@ extern "C" __attribute__((noinline)) __aicore__ void mhc_pre_proj_impl_v2(
         }
         for (uint32_t i = 0; i < 2; ++i) {
             WaitFlag<HardEvent::MTE2_V>(i ? EVENT_ID1 : EVENT_ID0);
-            ProjectChunk<4>(xBfPtr + i * xStep, xFpPtr + i * xStep, phiPtr + i * 5120,
-                            outPtr + i * outStep, rows, 4, 20, 32, 24);
+            if (rows == 6U) {
+                ProjectChunk<4, true>(xBfPtr + i * xStep, xFpPtr + i * xStep, phiPtr + i * 5120,
+                                      outPtr + i * outStep, 6, 4, 20, 32, 24);
+            } else {
+                ProjectChunk<4>(xBfPtr + i * xStep, xFpPtr + i * xStep, phiPtr + i * 5120,
+                                outPtr + i * outStep, rows, 4, 20, 32, 24);
+            }
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
             DataCopy(partialsGm[(lane * 2u + i) * 32], outUb[i * outStep], outParams);

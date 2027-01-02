@@ -32,7 +32,7 @@ from sgl_npu_mega.operators.native.toolkit import active_toolkit_root as _active
 from sgl_npu_mega.operators.native.toolkit import toolkit_op_supports
 from sgl_npu_mega.operators.native.transpose_batch_matmul import _ATTRIBUTES, _TENSORS, TransposeBatchMatMul
 
-from .glm53_flash_cache import FP8, cast_tensor, dynamic_quant_128, masked_write
+from .glm53_flash_cache import FP8, cast_tensor, dynamic_quant_128
 
 MAX_SERVING_BATCH_SIZE = 16
 MAX_VERIFY_TOKENS = 128
@@ -159,7 +159,7 @@ Glm53FlashDraftBF16MatMul = [_HADAMARD] + [
     _projection(4096, c, max_rows=MAX_SERVING_BATCH_SIZE, cores=cores, mix=True)
     for c, cores in ((2048, 28), (1536, 24), (512, 16), (4096, None))
 ]
-Glm53FlashDraftVocabMatMul = [_projection(4096, col, cores=32) for col in (19360, 38720, 77440, 154880)]
+Glm53FlashDraftVocabMatMul = [_projection(4096, 19360, cores=32)]
 _FLASH_ROUTER = derive_op(_ROUTER, {
     "inputs": [["x1", "bfloat16", ["row", 4096]], ["x2", "bfloat16", [288, 4096]]],
     "outputs": [["y", "float32", ["row", 288]]],
@@ -261,11 +261,10 @@ _KDA_CUBE = derive_op(_COLMAJOR_BASE, {"dimension_maximums": {"row": MAX_VERIFY_
 _KDA_MIX = derive_op(_KDA_CUBE, {
     "independent_cube": False, "allow_sync_all": True, "workspace_count": 1, "coarse_keys": {"mix": "*"},
 })
-_KDA_WIDTHS = (1024, 2048, 4096, 8192)
+_KDA_WIDTHS = (1024,)
 Glm53FlashVerifyMatMul = derive_op(_COLMAJOR, variants=(
     ({"inner": 4096, "column": 3336}, derive_op(_KDA_CUBE, core_num=27)),
-    ({"inner": 4096, "column": (6416, 12576, 24896)}, derive_op(_KDA_CUBE, core_num=32)),
-    ({"inner": 4096, "column": (3336, 6416, 12576, 24896)}, _KDA_MIX),
+    ({"inner": 4096, "column": 3336}, _KDA_MIX),
     ({"inner": 128, "column": _KDA_WIDTHS}, derive_op(_KDA_CUBE, core_num=36)),
     ({"inner": _KDA_WIDTHS, "column": 4096}, derive_op(_KDA_CUBE, core_num=36)),
     *_COLMAJOR.variants,
@@ -309,8 +308,6 @@ class Glm53FlashVerifyAdd:
 _VEC72 = tuple(range(1, 73))
 _SUPPORTED_SPLITS = {
     256: (128, 128), 2048: (1536, 512), 3072: (1024, 1024, 1024), 3336: (3072, 8, 128, 128),
-    6144: (2048, 2048, 2048), 6416: (6144, 16, 128, 128), 12288: (4096, 4096, 4096),
-    12576: (12288, 32, 128, 128), 24576: (8192, 8192, 8192), 24896: (24576, 64, 128, 128),
 }
 
 
@@ -320,20 +317,24 @@ class Glm53FlashVerifySplit:
     def __init__(self):
         self._operators = {}
 
-    def _slice_operator(self, rows, offset, width, total_width):
-        key = rows, total_width, offset, width
-        if key not in self._operators:
-            self._operators[key] = a5_op("Slice", {
-                "coarse_keys": {"vector": {k: _VEC72 for k in ("101", "150", "400")}},
-                "input_constants": {"offsets": [0, offset], "size": [rows, width]},
-                "inputs": [["x", "bfloat16", (rows, total_width)], ["offsets", "int64", (2,)], ["size", "int64", (2,)]],
-                "outputs": [["y", "bfloat16", (rows, width)]],
-            }, torch_attributes=())
-        return self._operators[key]
+    def _cann_slices(self, capture, value, expected, *, start_offset: int = 0):
+        rows, total = value.shape
+        outputs, offset = [], start_offset
+        for width in expected:
+            key = (rows, total, offset, width)
+            if (op := self._operators.get(key)) is None:
+                op = self._operators[key] = a5_op("Slice", {
+                    "coarse_keys": {"vector": {k: _VEC72 for k in ("101", "150", "400")}},
+                    "input_constants": {"offsets": [0, offset], "size": [rows, width]},
+                    "inputs": [["x", "bfloat16", (rows, total)], ["offsets", "int64", (2,)], ["size", "int64", (2,)]],
+                    "outputs": [["y", "bfloat16", (rows, width)]],
+                }, torch_attributes=())
+            outputs.append(op.capture_inputs(capture, (value,))[0])
+            offset += width
+        return tuple(outputs)
 
     def split_slices(self, capture, value, split_sizes):
-        total = value.shape[1] if value.ndim == 2 else None
-        expected = _SUPPORTED_SPLITS.get(total)
+        expected = _SUPPORTED_SPLITS.get(value.shape[1] if value.ndim == 2 else None)
         if (
             expected is None or value.device.type != "npu" or value.dtype != torch.bfloat16
             or not (1 <= value.shape[0] <= MAX_VERIFY_TOKENS) or not value.is_contiguous() or tuple(split_sizes) != expected
@@ -341,27 +342,11 @@ class Glm53FlashVerifySplit:
             return None
         return self._cann_slices(capture, value, expected)
 
-    def _cann_slices(self, capture, value, expected, *, start_offset: int = 0):
-        rows, total = value.shape
-        outputs, offset = [], start_offset
-        for width in expected:
-            outputs.append(self._slice_operator(rows, offset, width, total).capture_inputs(capture, (value,))[0])
-            offset += width
-        return tuple(outputs)
-
     def capture_torch(self, capture, function, args, kwargs):
         value = args[0] if args else kwargs["self"]
-        split_sizes = (
-            args[1]
-            if len(args) > 1
-            else kwargs.get("split_sizes", kwargs.get("split_size_or_sections", kwargs.get("split_size")))
-        )
+        split_sizes = args[1] if len(args) > 1 else kwargs.get("split_sizes", kwargs.get("split_size_or_sections", kwargs.get("split_size")))
         dim = args[2] if len(args) > 2 else kwargs.get("dim", 0)
-        if (
-            dim in (-1, 1)
-            and isinstance(split_sizes, (tuple, list))
-            and (parts := self.split_slices(capture, value, split_sizes)) is not None
-        ):
+        if dim in (-1, 1) and isinstance(split_sizes, (tuple, list)) and (parts := self.split_slices(capture, value, split_sizes)) is not None:
             return tuple(part.detach() for part in parts)
         return function(*args, **kwargs)
 
@@ -395,16 +380,6 @@ def record_glm53_flash_verify_split(capture, value, split_sizes):
     return tuple(part.contiguous() for part in torch.split(source, split_sizes, dim=-1))
 
 
-def record_glm53_flash_kda_tail_slices(capture, value, offset: int, widths: tuple[int, ...]):
-    """Slice only the trailing low-dimensional projections of fused_qkvbfg (e.g. f_a/g_a), skipping redundant Slice copies for qkv and beta."""
-    if (
-        capture is not None and value.ndim == 2 and value.device.type == "npu"
-        and value.dtype == torch.bfloat16 and 1 <= value.shape[0] <= 128 and value.is_contiguous()
-    ):
-        return _SHARED_SPLITTER._cann_slices(capture, value, widths, start_offset=offset)
-    return tuple(part.contiguous() for part in torch.split(value[:, offset:offset + sum(widths)], widths, dim=-1))
-
-
 _CHANNELS = ("rows", 128)
 _SIGMOID_BF16 = a5_op("Sigmoid", {
     "inputs": [["x", "bfloat16", _CHANNELS]], "outputs": [["y", "bfloat16", _CHANNELS]],
@@ -415,25 +390,42 @@ _MUL_BF16 = a5_op("Mul", {
 }, coarse={"vector": "*"}, torch_attributes=())
 
 
-def try_record_glm53_flash_kda_chain(capture, qkv, beta, gate, g, weight, norm, params, metadata, conv, state, *, temporal):
-    """Lazy registration keeps native-only installs and other graphs independent of the payload."""
+def record_glm53_flash_kda_qkvbfg(capture, hidden, weight):
+    """在静态图捕获期间优先走 32-AIC 高带宽 BF16 投影核，缺核时回退标准线性层。"""
+    from sgl_npu_mega.operators.ascendc.kda_conv_recurrent_onorm import try_kda_qkvbfg_proj
+
+    return out if (out := try_kda_qkvbfg_proj(capture, hidden, weight)) is not None else torch.nn.functional.linear(hidden, weight)
+
+
+def record_glm53_flash_kda_o_proj(capture, hidden, weight, scale):
+    """在静态图捕获且非量化权重下优先走 32-AIC BF16 输出投影核，缺核时回退 apply_linear。"""
+    from sgl_npu_mega.operators.ascendc.kda_conv_recurrent_onorm import try_kda_qkvbfg_proj
+
+    return out if (scale is None and (out := try_kda_qkvbfg_proj(capture, hidden, weight)) is not None) else apply_linear(hidden, weight, scale)
+
+
+def try_record_glm53_flash_kda_fg_chain(capture, packed, f_b_w, g_b_w, weight, norm, params, metadata, conv, state, *, temporal):
+    """Record fused MIX KDA (f_b/g_b L0C->UB + conv + recurrence + gated O-Norm)."""
     from sgl_npu_mega.operators.ascendc import kda_conv_recurrent_onorm as kda
 
-    inputs = kda.prepare_kda_inputs(
-        capture, qkv, beta, gate, g, weight, norm, params[0], params[1], metadata.conv_slots,
-        metadata.accepted, metadata.bounds, metadata.indices, metadata.invalid, conv, state,
-        source=(temporal, metadata.source),
+    use_split = (
+        packed.ndim == 2 and 2 <= packed.shape[0] <= 8 and packed.shape[1] == 3336
+        and metadata.conv_slots.numel() == 1
     )
-    if inputs is None or not kda.kda_direct_payload_available():
+    phase = 1 if use_split else 0
+    inputs = kda.prepare_kda_fg_inputs(
+        capture, packed, f_b_w, g_b_w, weight, norm, params[0], params[1], metadata.conv_slots,
+        metadata.accepted, metadata.bounds, metadata.indices, metadata.invalid, conv, state,
+        source=(temporal, metadata.source), phase=phase,
+    )
+    if inputs is None or not kda.kda_fg_payload_available():
         return None
-    op = torch.ops.mk_ascendc.kda_conv_recurrent_onorm_direct
-    if qkv is beta and qkv.ndim == 2 and 2 <= qkv.shape[0] <= 8 and qkv.shape[1] == 3336 and metadata.conv_slots.numel() == 1:
-        # All four V slices read the same history. Commit it only after the
-        # second node has received every slice of the unnormalized output.
+    op = torch.ops.mk_ascendc.kda_fg_conv_recurrent_onorm
+    if use_split:
         raw, history, updated = op(*inputs, 1)
-        normed, conv_ref, state_ref = op(*inputs[:2], raw, *inputs[3:13], history, updated, *inputs[15:], 2)
+        normed, conv_ref, state_ref = op(inputs[0], raw.view(-1, 1024), *inputs[2:12], history, updated, *inputs[14:], 2)
     else:
-        normed, conv_ref, state_ref = op(*inputs)
+        normed, conv_ref, state_ref = op(*inputs, 0)
     capture.retain_output(conv_ref)
     capture.retain_output(state_ref)
     return normed
@@ -678,12 +670,9 @@ def update_glm53_flash_kpool_rows(capture, table, rows, valid, values, *, previo
     if (written := try_record_dsa_masked_scatter(capture, table, rows, valid, values)) is not None:
         return written
     if table.dtype in (FP8, torch.float32):
-        if capture is not None:
-            raise UnsupportedNativeCapture("FP8 KPool requires masked scatter for both payload and scale")
-        return masked_write(table, rows, valid, values)
+        raise UnsupportedNativeCapture("FP8 KPool requires masked scatter for both payload and scale")
     previous = gather_glm53_flash_kpool_rows(capture, table, rows) if previous is None else previous
     if capture is None:
         return table.index_copy_(0, rows, torch.where(valid, values, previous))
     updates, = _Select.capture_inputs(capture, (valid, values, previous))
-    result, = _KV_SCATTER.capture_inputs(capture, (table.unsqueeze(1), rows[:, None], updates.unsqueeze(1)))
-    return result.view_as(table)
+    return _KV_SCATTER.capture_inputs(capture, (table.unsqueeze(1), rows[:, None], updates.unsqueeze(1)))[0].view_as(table)

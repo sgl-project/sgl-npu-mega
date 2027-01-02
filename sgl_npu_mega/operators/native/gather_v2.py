@@ -35,9 +35,6 @@ GatherRows = register(  # pylint: disable=invalid-name
     {
         dtype: a5_op('GatherV2', {
             **_GATHER_ROWS,
-            'coarse_keys': {'vector': {
-                '2000000008': (), **({'2000000004': (1, 2)} if dtype == 'int32' else {}),
-            }},
             'linear_partitions': {'2000000008': {
                 'fields': _PARTITION_FIELDS, 'elements_per_unit': elements,
             }},
@@ -47,7 +44,7 @@ GatherRows = register(  # pylint: disable=invalid-name
             'outputs': [['y', dtype, ['rows', 'width']]],
             **({'input_layouts': {'x': ('ND', ['vocab', 'width'])}} if dtype == 'int32' else {}),
             'torch_single_tensor_list': 'indices',
-        }, torch_attributes=_GATHER_ATTRS)
+        }, coarse={'vector': '*'}, torch_attributes=_GATHER_ATTRS)
         for dtype, elements in (('bfloat16', 4), ('int32', 2), ('int64', 1))
     },
     dispatch=0,

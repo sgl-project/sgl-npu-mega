@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sys
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
@@ -91,12 +92,15 @@ def _view(tensor: torch.Tensor):
     return _storage(tensor), tensor.storage_offset(), tensor_layout_meta(tensor)
 
 
-def _matches_view(tensor, spec):
-    """Validate live tensor views field-by-field to avoid rebuilding nested signature tuples on replay."""
-    storage, offset, (ptr, shape, stride, dtype, device) = spec
-    return (tensor.shape == shape and _storage(tensor) == storage and tensor.storage_offset() == offset
-            and tensor.data_ptr() == ptr and tensor.stride() == stride
-            and tensor.dtype == dtype and tensor.device == device)
+def npu_stream_id(device):
+    """Read the current stream on every call without materializing an NPU Stream wrapper."""
+    if device.type == "npu" and device.index is not None:
+        extension = sys.modules.get("torch_npu")
+        if getattr(extension, "npu", None) is torch.npu:
+            raw = getattr(getattr(extension, "_C", None), "_npu_getCurrentRawStream", None)
+            if callable(raw):
+                return raw(device.index)
+    return torch.npu.current_stream(device).npu_stream
 
 
 def npu_graph_ready(device) -> bool:
@@ -128,6 +132,22 @@ def is_unsupported_fallback_error(
     return False
 
 
+def safe_close_unit(unit, synchronize, label: str, *, on_close=None) -> None:
+    """回滚或清理时安全同步并关闭 GraphUnit/Session，记录异常而不掩盖主异常。"""
+    if unit is not None and callable(synchronize):
+        try:
+            synchronize()
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.exception("[sgl_npu_mega] GLM-5.3-Flash %s synchronize failed during rollback", label)
+    try:
+        if on_close is not None:
+            on_close()
+        elif unit is not None:
+            unit.close()
+    except Exception:  # pylint: disable=broad-exception-caught
+        logger.exception("[sgl_npu_mega] GLM-5.3-Flash %s close failed during rollback", label)
+
+
 def capture_npu_graph(run_eager, *, tag: str):
     """Capture and immediately replay an entry NPUGraph; return None only when capture is explicitly unsupported, propagating first-replay and runtime failures."""
     try:
@@ -143,6 +163,25 @@ def capture_npu_graph(run_eager, *, tag: str):
         return None
     graph.replay()
     return graph
+
+
+_HOOK_MISSING = object()
+
+
+def install_method_hook(target, method_name: str, wrapper) -> object:
+    """幂等挂载实例级方法钩子并返回原始属性（未覆写时返回哨兵）。"""
+    previous = vars(target).get(method_name, _HOOK_MISSING)
+    setattr(target, method_name, wrapper)
+    return previous
+
+
+def restore_method_hook(target, method_name: str, wrapper, previous=_HOOK_MISSING) -> None:
+    """仅当目标实例仍挂载指定 wrapper 时恢复原方法或删除实例属性。"""
+    if target is not None and vars(target).get(method_name, _HOOK_MISSING) is wrapper:
+        if previous is _HOOK_MISSING:
+            delattr(target, method_name)
+        else:
+            setattr(target, method_name, previous)
 
 
 @dataclass
@@ -204,22 +243,62 @@ def _record_profile_graph(runtime, capture_nodes, *, model_label: str, device_id
     if not isinstance(graph_id := getattr(runtime, "graph_id", None), int):
         return
     try:
-        from sgl_npu_mega.integration.graph_registry import dump_dag_nodes_to_file, record_graph
+        from sgl_npu_mega.integration.graph_registry import publish_graph_metadata
 
-        rank = _current_rank()
-        nodes = getattr(runtime, "op_names", None) or capture_nodes
-        record_graph(nodes, model_label=model_label, graph_id=graph_id, tp_rank=rank,
-                     device_id=int(device_id or 0), shape=shape)
-        if rank == 0:
-            dump_dag_nodes_to_file(nodes, model_label=model_label, graph_id=graph_id,
-                                   tp_rank=rank, filename=f"dag_nodes_{model_label.lower()}.txt")
+        publish_graph_metadata(
+            getattr(runtime, "op_names", None) or capture_nodes,
+            model_label=model_label, graph_id=graph_id, tp_rank=_current_rank(),
+            device_id=int(device_id or 0), shape=shape,
+        )
     except Exception:
         logger.debug("[sgl_npu_mega] failed to register profile graph metadata", exc_info=True)
+
+
+def _order_sparse_mix(nodes):
+    """Keep branches feeding a fused Finalize from straddling the all-AIV barrier."""
+    def tensor_id(tensor):
+        while getattr(tensor, "_base", None) is not None:
+            tensor = tensor._base
+        return id(tensor)
+
+    producers = {}
+    pending = set()
+    edges = []
+    for i, node in enumerate(nodes):
+        if node.op_name == "mx_grouped_mlp" and node.attrs.get("sparse") == 1:
+            pending.add(i)
+        elif node.op_name.startswith("MoeFinalizeAllReduceMhcPost") and pending:
+            # Read the provider IO contract through Blade's canonical view dependencies.
+            _, routed, shared, _, inverse, _, h_res, h_post, *_ = node.graph_inputs
+            mix, w2, init, post, post2 = (
+                producers.get(tensor_id(t)) for t in (routed, shared, inverse, h_res, h_post)
+            )
+            if (mix not in pending or w2 is None or init is None or post is None or post != post2
+                    or w2 >= mix or init >= mix or nodes[w2].op_name != "QuantBatchMatmulV3"
+                    or nodes[post].op_name != "mhc_post_sinkhorn"
+                    or nodes[init].op_name != "moe_init_routing_sparse"
+                    or producers.get(tensor_id(nodes[mix].graph_inputs[-1])) != init):
+                raise RuntimeError(f"Invalid sparse MIX branches at Finalize {i}")
+            pending.remove(mix)
+            edges.append((w2, mix))
+            if post >= mix:
+                raise RuntimeError(f"Late Post branch at sparse MIX {mix}")
+            edges.append((post, mix))
+        for output in node.outputs:
+            producers[tensor_id(output)] = i
+    if pending:
+        raise RuntimeError(f"Missing fused Finalize for sparse MIX nodes {sorted(pending)}")
+    for src, dst in edges:
+        op = nodes[dst]
+        if src not in op.control_predecessors:
+            op.control_predecessors = (*op.control_predecessors, src)
+    logger.info("[sgl_npu_mega] ordered %d sparse MIX nodes before static compilation", len(edges) // 2)
 
 
 def _capture_recorded_graph(
     record, output_tensors, *, device_id, extra_native_ops,
     static_fusion, default_native_ops=None, num_experts: int = 288, profile_label=None, shape=None,
+    order_sparse_mix=False,
 ):
     from bladert.graph.capture import UnsupportedNativeCapture
 
@@ -245,6 +324,8 @@ def _capture_recorded_graph(
 
         has_gmm = any(n.op_name in ("GroupedMatmul", "GroupedMatmulSwigluQuantV2") or n.op_name.startswith("tiled_grouped_matmul") for n in groups[0])
         options.update(moe_callback_options(num_experts if has_gmm else 0))
+    if order_sparse_mix:
+        _order_sparse_mix(groups[0])
     runtime = capture.build(device_id=device_id, **options)
     if profile_label is not None:
         _record_profile_graph(runtime, groups[0], model_label=profile_label, device_id=device_id, shape=shape)
@@ -284,17 +365,9 @@ def capture_static_session(
         raise
 
 
-def has_verify_vocab_shard(output) -> bool:
-    """Return whether a Verify output carries vocabulary shard metadata (supports both new and legacy SGLang interfaces)."""
-    layout = getattr(output, "next_token_logits_layout", None)
-    if layout is not None:
-        return layout.kind == "vocab" and layout.vocab is not None
-    return getattr(output, "next_token_logits_vocab_shard", None) is not None
-
-
 def capture_bound_verify(
     forward, inputs, *, required_writes, extra_native_ops=None, default_native_ops=None,
-    refresh=None, num_experts: int = 288, profile_label: str = "TARGET", shape=None,
+    refresh=None, num_experts: int = 288, profile_label: str = "TARGET", shape=None, order_sparse_mix=False,
 ):
     """Capture a whole-graph Target Verify/Decode unit bound to persistent runner slots."""
     from bladert.graph.compile.graph_unit import GraphUnit
@@ -310,13 +383,13 @@ def capture_bound_verify(
         output_tensors, device_id=inputs[0].device.index,
         extra_native_ops=extra_native_ops, default_native_ops=default_native_ops,
         static_fusion=True, num_experts=num_experts, profile_label=profile_label, shape=shape,
+        order_sparse_mix=order_sparse_mix,
     )
     try:
         copies = sum(n.op_name in ("aten::copy_", "aten::clone", "copy_", "clone") for n in runtime.nodes)
         logger.info(
-            "[sgl_npu_mega] %s compiled source_nodes=%d compiled_nodes=%d expected_cache_writes=%d copy_or_clone_nodes=%d vocab_shard=%s graph_id=%d",
+            "[sgl_npu_mega] %s compiled source_nodes=%d compiled_nodes=%d expected_cache_writes=%d copy_or_clone_nodes=%d graph_id=%d",
             profile_label, len(runtime.nodes), len(runtime.op_names), len(required_writes), copies,
-            has_verify_vocab_shard(output),
             runtime.graph_id,
         )
         bindings = tuple(_view(t) for t in inputs)
@@ -418,6 +491,7 @@ _VERIFIED_CTRL_GROUP: tuple[object, int] | None = None
 _VERIFIED_CTRL_OWNERS: set[str] = set()
 _VERIFIED_ROW_ALIGN_READY: bool = False
 _VERIFIED_PRE4_READY: bool = False
+_VERIFIED_P2P_VOCAB_AG_READY: bool = False
 
 
 def verified_tp_control_group() -> tuple[object, int] | None:
@@ -430,14 +504,38 @@ def verified_row_align_ready() -> bool:
     return _VERIFIED_ROW_ALIGN_READY
 
 
+def update_dsa_ctrl_tensor(
+    ctrl: torch.Tensor | None,
+    prev_val: tuple[int, ...] | None,
+    val: tuple[int, ...],
+    device,
+) -> tuple[torch.Tensor, tuple[int, ...]]:
+    """维护小型 int32 静态控制张量：仅对变化的元素在 NPU 上执行异步原址 ``fill_``，消除同步 H2D 拷贝。"""
+    if ctrl is None or ctrl.device != device or ctrl.numel() != len(val):
+        return torch.tensor(val, dtype=torch.int32, device=device), val
+    if val != prev_val:
+        if ctrl.device.type == "npu" and all(-0x80000000 <= int(v) <= 0x7FFFFFFF for v in val):
+            for idx, v in enumerate(val):
+                if prev_val is None or prev_val[idx] != v:
+                    ctrl.narrow(0, idx, 1).fill_(int(v))
+        else:
+            ctrl.copy_(torch.tensor(val, dtype=torch.int32))
+    return ctrl, val
+
+
 def verified_pre4_ready() -> bool:
     """Return whether all TP ranks agreed that the Pre4-fused row-aligned P2P binary is prewarmed."""
     return _VERIFIED_PRE4_READY
 
 
+def verified_p2p_vocab_ag_ready() -> bool:
+    """返回所有 TP rank 是否一致完成 64-AIV 纯 P2P 词表 AllGather+FP32 二进制预热。"""
+    return _VERIFIED_P2P_VOCAB_AG_READY
+
+
 def clear_verified_tp_control_group(owner: str | None = None) -> None:
     """Release the cached preflight TP Gloo control group once all registered owners have cleaned up."""
-    global _VERIFIED_CTRL_GROUP, _VERIFIED_ROW_ALIGN_READY, _VERIFIED_PRE4_READY
+    global _VERIFIED_CTRL_GROUP, _VERIFIED_ROW_ALIGN_READY, _VERIFIED_PRE4_READY, _VERIFIED_P2P_VOCAB_AG_READY
     if owner is None:
         _VERIFIED_CTRL_OWNERS.clear()
     else:
@@ -445,6 +543,7 @@ def clear_verified_tp_control_group(owner: str | None = None) -> None:
     if owner == "Verify" or not _VERIFIED_CTRL_OWNERS:
         _VERIFIED_ROW_ALIGN_READY = False
         _VERIFIED_PRE4_READY = False
+        _VERIFIED_P2P_VOCAB_AG_READY = False
     if not _VERIFIED_CTRL_OWNERS:
         _VERIFIED_CTRL_GROUP = None
 
@@ -536,7 +635,6 @@ def _draft_top1_enabled(tp_size, rows, policy, device, dtype):
 
 
 def _prepare_draft_top1(tp, group, provider, draft_capture, rows, policy, template, all_admit):
-    # Negotiate enablement before allocating independent symmetric memory; if any rank declines, keep the prewarmed gather path.
     from sgl_npu_mega.operators.collectives import record_p2p_top1
 
     enabled = False
@@ -544,21 +642,18 @@ def _prepare_draft_top1(tp, group, provider, draft_capture, rows, policy, templa
         draft_capture.p2p_top1 = None
         enabled = (
             _draft_top1_enabled(tp.world_size, rows, policy, template.device, template.dtype)
-            and provider.world == 8
-            and provider.reference_group is group and template.device.index == provider.device
+            and provider.world == 8 and provider.reference_group is group and template.device.index == provider.device
         )
     if not all_admit(enabled):
         return
-    signature = None
-    fatal = None
+    signature = fatal = None
     try:
-        kernel = provider.prepare_p2p_top1(group, rows, template.device)
-        if kernel is not None:
+        if (kernel := provider.prepare_p2p_top1(group, rows, template.device)) is not None:
             signature = (
                 kernel.entry, _artifact_signature(kernel.artifact), sha256(kernel.artifact.read_bytes()).digest(),
                 kernel.blocks, kernel.fixed_vector_lanes, kernel.sync_all, kernel.input_names, kernel.outputs,
             )
-    except Exception as exc:  # Align with prepare_collectives.phase: decline only expected capability errors; propagate programming bugs and fatal device faults.
+    except Exception as exc:
         if is_fatal_device_error(exc) or not isinstance(exc, (NotImplementedError, RuntimeError, OSError, ValueError)):
             logger.warning("[sgl_npu_mega] Draft P2P Top1 fatal error: %s", exc)
             fatal = exc
@@ -572,7 +667,7 @@ def _prepare_draft_top1(tp, group, provider, draft_capture, rows, policy, templa
 
 
 def mhc_row_align_enabled(shape, world):
-    """Support row-aligned OneShot+MhcPost(+Pre4) on TP8 for 4..8x4096 (covering MTP=3..7, BS=2 MTP=1..3, etc.)."""
+    """Support row-aligned OneShot+MhcPost(+Pre4) on TP8 for 4..8x4096."""
     return world == 8 and len(shape) == 2 and 4 <= int(shape[0]) <= 8 and int(shape[1]) == 4096
 
 
@@ -582,50 +677,45 @@ def prepare_collectives(
     prepare_mhc_post: bool = False, draft_capture=None, decode_mode: bool = False,
 ) -> bool:
     """Prewarm and collectively admit AllReduce and optional vocab AllGather communicators across TP ranks."""
+    import importlib
     import torch.distributed as dist
     from sglang.srt.runtime_context import get_parallel
 
     from sgl_npu_mega.integration.routing import all_admit
 
-    global _VERIFIED_ROW_ALIGN_READY, _VERIFIED_PRE4_READY
+    global _VERIFIED_CTRL_GROUP, _VERIFIED_ROW_ALIGN_READY, _VERIFIED_PRE4_READY, _VERIFIED_P2P_VOCAB_AG_READY
     if role == "Verify":
-        _VERIFIED_ROW_ALIGN_READY = _VERIFIED_PRE4_READY = False
+        _VERIFIED_ROW_ALIGN_READY = _VERIFIED_PRE4_READY = _VERIFIED_P2P_VOCAB_AG_READY = False
     parallel = get_parallel()
     tp = parallel.tp_group
     if tp.world_size == 1:
         clear_verified_tp_control_group()
         return tp is parallel.attn_tp_group and head.tp_size == 1 and head.num_embeddings_per_partition > 0
     if not (dist.is_initialized() and dist.get_backend(tp.cpu_group) == "gloo"):
-        logger.info("[sgl_npu_mega] %s collective preflight requires an initialized gloo TP group", role)
         return False
-
     declines = (NotImplementedError, RuntimeError, OSError, ValueError)
 
     @contextmanager
     def phase(name, expected=declines):
-        # Every rank votes on unexpected errors before the normal admission vote.
         fatal = None
         try:
             yield
         except expected as exc:
             if is_fatal_device_error(exc):
-                logger.warning("[sgl_npu_mega] %s collective %s fatal device error: %s", role, name, exc)
                 fatal = exc
+                logger.warning("[sgl_npu_mega] %s collective %s fatal device error: %s", role, name, exc)
             else:
                 logger.info("[sgl_npu_mega] %s collective %s declined: %s", role, name, exc)
         except Exception as exc:
-            logger.warning("[sgl_npu_mega] %s collective %s unexpected error: %s", role, name, exc)
             fatal = exc
+            logger.warning("[sgl_npu_mega] %s collective %s unexpected error: %s", role, name, exc)
         if not all_admit(fatal is None):
             raise RuntimeError(f"GLM-5.3-Flash {role} collective {name} failed on a TP rank") from fatal
 
     plan_spec = None
     with phase("preflight", (*declines, ImportError)):
-        import importlib
-
         provider_mod = importlib.import_module("sgl_npu_mega.operators.collectives.provider")
         from sglang.srt.layers.moe.utils import post_experts_reduction_group, post_experts_sum_is_one_all_reduce
-
         from sgl_npu_mega.operators._device import _vector_core_count
 
         provider_type = provider_mod.NativeCollectives
@@ -635,9 +725,7 @@ def prepare_collectives(
             and head.num_embeddings_per_partition > 0
             and provider_type.supports_group(group := flash_tp_device_group(tp))
         ):
-            gathers = tuple(extra_gather_shapes)
-            if include_gather:
-                gathers = (((hidden_shape[0], head.num_embeddings_per_partition), logits_dtype), *gathers)
+            gathers = ((((hidden_shape[0], head.num_embeddings_per_partition), logits_dtype),) if include_gather else ()) + tuple(extra_gather_shapes)
             reduce_samples = (template.new_empty(hidden_shape, dtype=hidden_dtype),)
             gather_samples = tuple(template.new_empty(s, dtype=d) for s, d in gathers)
             blocks = _vector_core_count(template.device.index) if template.device.type == "npu" else None
@@ -653,74 +741,80 @@ def prepare_collectives(
 
                     if not supports_fixed_vector_lanes():
                         raise NotImplementedError("P2P fixed Vector lanes require a matching Blade runtime")
-            align = (
-                role == "Verify" and not decode_mode and prepare_mhc_post
-                and mhc_row_align_enabled(hidden_shape, tp.world_size)
-            )
+            align = role == "Verify" and not decode_mode and prepare_mhc_post and mhc_row_align_enabled(hidden_shape, tp.world_size)
             plan_spec = (
                 policy, blocks, align,
                 tuple((tuple(s.shape), str(s.dtype)) for s in reduce_samples),
                 tuple((tuple(s.shape), str(s.dtype)) for s in gather_samples),
             )
-    if not all_admit(plan_spec is not None):
+    if not all_admit(plan_spec is not None) or not _tp_hashes_match(tp, plan_spec):
         return False
-    # Agree on the full call sequence before the provider initializes any communicator.
-    if not _tp_hashes_match(tp, plan_spec):
-        logger.info("[sgl_npu_mega] %s collective preflight plan differs across TP ranks", role)
-        return False
-
-    # Before provider initialization or collectives, verify across ranks via tp.cpu_group that device and control groups have identical membership;
-    # decline uniformly if any rank fails or differs in order, preventing a Gloo vs. HCCL split (H3).
     ctrl_ok = False
     with phase("control_group_verify", (*declines, KeyError)):
-        ctrl_ok = (
-            dist.get_backend(tp.cpu_group) == "gloo"
-            and dist.get_process_group_ranks(tp.cpu_group) == dist.get_process_group_ranks(group)
-        )
+        ctrl_ok = dist.get_backend(tp.cpu_group) == "gloo" and dist.get_process_group_ranks(tp.cpu_group) == dist.get_process_group_ranks(group)
     if not all_admit(ctrl_ok):
         return False
 
-    global _VERIFIED_CTRL_GROUP
     _VERIFIED_CTRL_GROUP = (tp.cpu_group, int(tp.world_size))
     _VERIFIED_CTRL_OWNERS.add(role)
-
     bind_ctrl = getattr(provider_mod, "bind_control_group", None)
-    ctrl_ctx = bind_ctrl(group, tp.cpu_group, verified=True) if callable(bind_ctrl) else nullcontext()
-    with torch.no_grad(), p2p_policy(), ctrl_ctx:
+    with torch.no_grad(), p2p_policy(), (bind_ctrl(group, tp.cpu_group, verified=True) if callable(bind_ctrl) else nullcontext()):
         provider = None
         with phase("initialization"):
             provider = provider_type.create(group, agree=lambda state: _tp_hashes_match(tp, state))
         if not all_admit(provider is not None):
             return False
-        signatures = []
-        row_align_ready = pre4_ready = False
+        signatures, row_align_ready, pre4_ready, vocab_ag_ready = [], False, False, False
+
+        def _record_sig(prepared, tag: str) -> bool:
+            signatures.append((prepared[1], _artifact_signature(prepared[0])) if prepared is not None else (tag, None))
+            return prepared is not None
+
+        if role == "Verify" and logits_dtype == torch.bfloat16 and callable(prewarm_vg := getattr(provider, "prewarm_p2p_vocab_allgather_fp32", None)):
+            vocab_sample = None
+            with phase("vocab_ag_sample"):
+                vocab_sample = template.new_empty((hidden_shape[0], head.num_embeddings_per_partition), dtype=logits_dtype)
+            local_vg = None
+            if all_admit(vocab_sample is not None):
+                with phase("vocab_ag_prewarm"):
+                    local_vg = prewarm_vg(vocab_sample, group)
+            # 全 TP 投票决议 P2P vocab_ag_fp32 是否就绪，避免单卡失败导致后续 prepare_all_gather 通信序列错位死锁。
+            vocab_ag_ready = all_admit(local_vg is not None)
+            _record_sig(local_vg if vocab_ag_ready else None, "vocab_ag_fp32")
+            if not vocab_ag_ready and not include_gather and not decode_mode and vocab_sample is not None:
+                gather_samples = (vocab_sample, *gather_samples)
         for method, samples in (("prepare_all_reduce", reduce_samples), ("prepare_all_gather", gather_samples)):
             for sample in samples:
                 ready = False
                 with phase("preparation"):
                     if method == "prepare_all_reduce" and prepare_mhc_post:
-                        kernel = provider.prepare_all_reduce(sample, group, prepare_mhc_post=True)
-                        prep_mhc_post = getattr(provider, "prepare_mhc_post", None)
-                        if callable(prep_mhc_post):
-                            mhc_prepared = prep_mhc_post(sample)
-                            if mhc_prepared is not None:
-                                signatures.append((mhc_prepared[1], _artifact_signature(mhc_prepared[0])))
-                            else:
-                                signatures.append(("mhc_post", None))
+                        kernel = provider.prepare_all_reduce(sample, group, prepare_mhc_post=not align)
+                        if not align and callable(prep_mhc_post := getattr(provider, "prepare_mhc_post", None)):
+                            _record_sig(prep_mhc_post(sample), "mhc_post")
+                            if role == "Verify" and not decode_mode:
+                                _record_sig(prep_mhc_post(sample, fuse_moe=True), "mhc_post_moe")
                         if align and blocks == 64 and provider.p2p_channel(sample, blocks, tp.world_size) == ("oneshot", 64):
-                            prepared = provider.prepare_mhc_row_align(sample)
-                            if prepared is None:
+                            if not _record_sig(provider.prepare_mhc_row_align(sample), "oneshot_row"):
                                 raise NotImplementedError("Row-aligned reduction kernel prewarm failed")
-                            signatures.append((prepared[1], _artifact_signature(prepared[0])))
                             row_align_ready = True
-                            prepared_pre4 = provider.prepare_mhc_row_align(sample, fuse_pre4=True)
-                            if prepared_pre4 is not None:
-                                signatures.append((prepared_pre4[1], _artifact_signature(prepared_pre4[0])))
-                                pre4_ready = True
-                            else:
-                                signatures.append(("oneshot_row_pre4", None))
+                            _record_sig(provider.prepare_mhc_row_align(sample, fuse_moe=True), "oneshot_row_moe")
+                            pre4_ready = all(
+                                _record_sig(
+                                    provider.prepare_mhc_row_align(sample, fuse_pre4=True, fuse_moe=tm, sinkhorn_tail=mode),
+                                    f"oneshot_row_pre4{'_moe' if tm else ''}_{mode}",
+                                )
+                                for tm, mode in ((False, "rms"), (True, "rms"), (False, "smx"), (True, "smx"), (False, "dmx"))
+                            )
                     else:
                         kernel = getattr(provider, method)(sample, group)
+                        if (
+                            method == "prepare_all_reduce" and role == "Draft" and tp.world_size == 8 and blocks == 64
+                            and sample.ndim == 2 and 1 <= int(sample.shape[0]) <= 16 and int(sample.shape[1]) == 4096
+                            and provider.p2p_channel(sample, blocks, tp.world_size)[0] in ("oneshot", "twoshot")
+                            and callable(prep_add_rms := getattr(provider, "prepare_add_rms", None))
+                        ):
+                            for tm, mode in ((False, "dmx"), (True, "smx")):
+                                _record_sig(prep_add_rms(sample, group=group, fuse_moe=tm, tail_mode=mode), f"oneshot_{'moe_' if tm else ''}add_rms_{mode}")
                     if kernel is None:
                         raise NotImplementedError(f"{method} declined the sample")
                     signatures.append((
@@ -733,11 +827,11 @@ def prepare_collectives(
                 if not all_admit(ready):
                     return False
         if signatures and not _tp_hashes_match(tp, signatures):
-            logger.info("[sgl_npu_mega] %s collective algorithm agreement failed across TP ranks", role)
             return False
         if role == "Verify":
-            _VERIFIED_ROW_ALIGN_READY = row_align_ready
-            _VERIFIED_PRE4_READY = pre4_ready
+            _VERIFIED_ROW_ALIGN_READY, _VERIFIED_PRE4_READY, _VERIFIED_P2P_VOCAB_AG_READY = (
+                row_align_ready, pre4_ready, vocab_ag_ready,
+            )
         if role == "Draft" and tp.world_size == 8 and not include_gather:
             _prepare_draft_top1(tp, group, provider, draft_capture, hidden_shape[0], policy, template, all_admit)
     return True
@@ -833,59 +927,44 @@ def run_static_tuning(
         )
     run_warmup_static = vote(has_warmup_static)
 
-    def _run_staged(body, phase_name: str) -> bool:
+    def _run_staged(body, phase_name: str, *, result: bool) -> bool:
         with capture_phase(vote, f"{phase_name} staging"), stage() as staged:
             if not vote(staged is not False):
                 if on_stage_failed is not None:
                     on_stage_failed()
                 return False
             body()
-        return True
+        if post_warmup_hook is not None:
+            _call_in_phase(vote, "post-warmup hook", post_warmup_hook)
+        return result
 
     if not vote(count > 0):
         if run_warmup_static:
-            def _warm_only():
-                with capture_phase(vote, "static warmup"):
-                    warmup_static()
-
-            if not _run_staged(_warm_only, "static warmup"):
-                return False
+            return _run_staged(lambda: _call_in_phase(vote, "static warmup", warmup_static), "static warmup", result=False)
         if post_warmup_hook is not None:
-            with capture_phase(vote, "post-warmup hook"):
-                post_warmup_hook()
+            _call_in_phase(vote, "post-warmup hook", post_warmup_hook)
         return False
     tune = getattr(runtime, "run_with_static_tuning", None) if requested else None
-    capable = callable(tune) and (world_size == 1 or gloo_group_ready)
-    if not vote(capable):
-        def _fallback_warmup():
+    if not vote(callable(tune) and (world_size == 1 or gloo_group_ready)):
+        def _fallback():
             if run_warmup_static:
-                with capture_phase(vote, "static warmup"):
-                    warmup_static()
+                _call_in_phase(vote, "static warmup", warmup_static)
             for _ in range(count):
-                with capture_phase(vote, "Session warmup"):
-                    runtime.run()
+                _call_in_phase(vote, "Session warmup", runtime.run)
 
-        if not _run_staged(_fallback_warmup, "fallback warmup"):
-            return False
-        if post_warmup_hook is not None:
-            with capture_phase(vote, "post-warmup hook"):
-                post_warmup_hook()
-        return False
+        return _run_staged(_fallback, "fallback warmup", result=False)
 
-    def _tune_and_warm():
-        with capture_phase(vote, "static tuning"):
-            tune()
-        # The existing tuning launch is the first warmup.
+    def _tune():
+        _call_in_phase(vote, "static tuning", tune)
         for _ in range(1, count):
-            with capture_phase(vote, "Session warmup"):
-                runtime.run()
+            _call_in_phase(vote, "Session warmup", runtime.run)
 
-    if not _run_staged(_tune_and_warm, "static tuning"):
-        return False
-    if post_warmup_hook is not None:
-        with capture_phase(vote, "post-warmup hook"):
-            post_warmup_hook()
-    return True
+    return _run_staged(_tune, "static tuning", result=True)
+
+
+def _call_in_phase(vote, phase_name: str, fn) -> None:
+    with capture_phase(vote, phase_name):
+        fn()
 
 
 def write_json_binding(npu_binding, report: dict[str, object], *, suffix: str = "", shape_key=None) -> None:

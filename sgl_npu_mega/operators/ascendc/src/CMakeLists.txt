@@ -129,8 +129,16 @@ function(mk_add_operator OP_NAME ARCH_KIND)
     if(OP_NAME STREQUAL "dual_branch_rms_mx_fp8_kv_scatter")
         list(APPEND KERNEL_HEADERS
             "${CMAKE_CURRENT_SOURCE_DIR}/dsa_masked_scatter/register/op_host/dsa_masked_scatter_tiling.h")
-    elseif(OP_NAME STREQUAL "mx_grouped_projection")
-        list(APPEND OP_EXTRA_FLAGS -O3 --cce-auto-sync=off -D__AIC__)
+    elseif(OP_NAME STREQUAL "mx_grouped_mlp"
+           OR OP_NAME STREQUAL "mx_grouped_mlp_dense" OR OP_NAME STREQUAL "kda_qkvbfg_proj"
+           OR OP_NAME STREQUAL "mx_linear_cube"
+           OR OP_NAME STREQUAL "mhc_cube_dual_mx")
+        if(ARCH_KIND STREQUAL "cube")
+            list(APPEND OP_EXTRA_FLAGS -O3 --cce-auto-sync=off -D__AIC__)
+        else()
+            # mx_grouped_mlp 全标量隔离事件标记，开启 -O3 释放 Blaze BlockMmad 全速流水。
+            list(APPEND OP_EXTRA_FLAGS -O3 --cce-auto-sync=off)
+        endif()
         set(OP_EXTRA_INCLUDES
             -I${ASCEND_TOOLKIT_HOME}/compiler/tikcpp/tikcfw/lib
             -I${ASCEND_TOOLKIT_HOME}/compiler/tikcpp/tikcfw/tiling
@@ -175,11 +183,9 @@ endfunction()
 # Capture-only AscendC operators (registered via MK_DEFINE_OP in libmk_operators.a).
 mk_add_operator(moe_init_routing vec)
 mk_add_operator(moe_init_routing_sparse vec)
-mk_add_operator(rms_dual_mx_quant vec mx_quant)
 mk_add_operator(clipped_swiglu_mx_quant vec mx_quant)
 mk_add_operator(mhc_pre_proj vec mhc_pre_sinkhorn)
 mk_add_operator(mhc_sinkhorn_rms_norm vec mhc_pre_sinkhorn mhc_sinkhorn -DMK_MHC_MODE=0)
-mk_add_operator(mhc_sinkhorn_dual_mx vec mhc_pre_sinkhorn mhc_sinkhorn -DMK_MHC_MODE=1)
 mk_add_operator(mhc_post_sinkhorn vec mhc_pre_sinkhorn mhc_sinkhorn -DMK_MHC_MODE=2)
 mk_add_operator(split_kv_prepare vec split_kv_attention)
 mk_add_operator(attention_lse_merge vec split_kv_attention)
@@ -188,16 +194,29 @@ mk_add_operator(pack_scatter_dsa_c8_kv vec)
 mk_add_operator(dsa_masked_scatter vec)
 mk_add_operator(dsa_kpool_write_fused vec)
 mk_add_operator(pack_scatter_dsa_fp8_rope0 vec dsa_masked_scatter dsa_masked_scatter -DMK_PACK_ROPE0)
-mk_add_operator(kda_conv_recurrent_onorm_direct vec kda_conv_recurrent_onorm)
+mk_add_operator(kda_fg_conv_recurrent_onorm mix)
 
-# Optional CUBE operators depend on CANN ops_transformer built-in blaze headers; probe during configure based on build mode and skip if absent without blocking the build.
+# Optional CUBE/MIX operators depend on CANN ops_transformer built-in blaze headers; probe during configure based on build mode and skip if absent without blocking the build.
 set(MK_BLAZE_ROOT "${ASCEND_TOOLKIT_HOME}/opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc/common")
 set(MK_BLAZE_MX_GEMM_HEADER "${MK_BLAZE_ROOT}/blaze/gemm/block/block_mmad_qgmm_mx.h")
-if((BUILD_KERNELS AND EXISTS "${MK_BLAZE_MX_GEMM_HEADER}")
-   OR (NOT BUILD_KERNELS AND EXISTS "${ASCENDC_KERNELS_DIR}/mx_grouped_projection.o"))
-    mk_add_operator(mx_grouped_projection cube)
-else()
-    message(WARNING "Skipping optional CUBE kernel mx_grouped_projection (BUILD_KERNELS=${BUILD_KERNELS})")
+set(_MK_HAS_BLAZE FALSE)
+if(BUILD_KERNELS AND EXISTS "${MK_BLAZE_MX_GEMM_HEADER}")
+    set(_MK_HAS_BLAZE TRUE)
+endif()
+if(_MK_HAS_BLAZE OR (NOT BUILD_KERNELS AND EXISTS "${ASCENDC_KERNELS_DIR}/kda_qkvbfg_proj.o"))
+    mk_add_operator(kda_qkvbfg_proj cube)
+endif()
+if(_MK_HAS_BLAZE OR (NOT BUILD_KERNELS AND EXISTS "${ASCENDC_KERNELS_DIR}/mx_linear_cube.o"))
+    mk_add_operator(mx_linear_cube cube)
+endif()
+if(_MK_HAS_BLAZE OR (NOT BUILD_KERNELS AND EXISTS "${ASCENDC_KERNELS_DIR}/mhc_cube_dual_mx.o"))
+    mk_add_operator(mhc_cube_dual_mx mix mhc_cube_fused mhc_cube_fused)
+endif()
+if(_MK_HAS_BLAZE OR (NOT BUILD_KERNELS AND EXISTS "${ASCENDC_KERNELS_DIR}/mx_grouped_mlp.o"))
+    mk_add_operator(mx_grouped_mlp mix)
+    if(BUILD_KERNELS OR EXISTS "${ASCENDC_KERNELS_DIR}/mx_grouped_mlp_dense.o")
+        mk_add_operator(mx_grouped_mlp_dense mix mx_grouped_mlp mx_grouped_mlp -DMK_MLP_DENSE_PLAN)
+    endif()
 endif()
 
 string(JOIN "\n" _MK_ENABLED_KERNELS_TEXT ${_MK_ENABLED_KERNELS})
@@ -243,6 +262,11 @@ if(BUILD_BLOCKRT)
             ${ASCEND_TOOLKIT_HOME}/${ARCH_PREFIX}/include
     )
     target_compile_options(ascendc_ops PRIVATE ${LIBMEGA_EXTRA_FLAGS} -fPIC)
+    # Default single-config builds otherwise run the per-replay tensor checks at -O0.
+    if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES
+       AND NOT "${CMAKE_CXX_FLAGS} ${LIBMEGA_EXTRA_FLAGS}" MATCHES "(^|[ ;])-O")
+        target_compile_options(ascendc_ops PRIVATE -O3)
+    endif()
     target_link_directories(ascendc_ops
         PRIVATE
             ${TORCH_NPU_LIB_DIR}

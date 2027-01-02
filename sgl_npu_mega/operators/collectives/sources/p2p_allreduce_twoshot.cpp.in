@@ -32,8 +32,13 @@ static constexpr uint64_t kEpochBaseOffset =
 #ifdef MK_FUSE_MHC_POST
 static constexpr uint32_t kTileElems = 1024;
 static constexpr uint32_t kRegTileElems = 512;
+#ifdef MK_FUSE_MOE_FINALIZE
+#define MK_TWOSHOT_ENTRY mk_p2p_allreduce_push_twoshot_mhc_post_moe_bfloat16
+#define MK_TWOSHOT_IMPL  mk_p2p_allreduce_push_twoshot_mhc_post_moe_bfloat16_impl
+#else
 #define MK_TWOSHOT_ENTRY mk_p2p_allreduce_push_twoshot_mhc_post_bfloat16
 #define MK_TWOSHOT_IMPL  mk_p2p_allreduce_push_twoshot_mhc_post_bfloat16_impl
+#endif
 #else
 #define MK_TWOSHOT_ENTRY mk_p2p_allreduce_push_twoshot_bfloat16
 #define MK_TWOSHOT_IMPL  mk_p2p_allreduce_push_twoshot_bfloat16_impl
@@ -84,6 +89,16 @@ extern "C" __attribute__((noinline)) __aicore__ void MK_TWOSHOT_IMPL(
     __gm__ const uint64_t *args)
 {
     __gm__ const uint64_t *meta = reinterpret_cast<__gm__ const uint64_t *>(args[0]);
+#if defined(MK_FUSE_MHC_POST) && defined(MK_FUSE_MOE_FINALIZE)
+    __gm__ const bfloat16_t *routed_ptr = reinterpret_cast<__gm__ const bfloat16_t *>(args[1]);
+    __gm__ const bfloat16_t *shared_ptr = reinterpret_cast<__gm__ const bfloat16_t *>(args[2]);
+    __gm__ const float *weights_ptr = reinterpret_cast<__gm__ const float *>(args[3]);
+    __gm__ const int32_t *inv_ptr = reinterpret_cast<__gm__ const int32_t *>(args[4]);
+    __gm__ const bfloat16_t *x_ptr = reinterpret_cast<__gm__ const bfloat16_t *>(args[5]);
+    __gm__ const float *hres_ptr = reinterpret_cast<__gm__ const float *>(args[6]);
+    __gm__ const float *hpost_ptr = reinterpret_cast<__gm__ const float *>(args[7]);
+    __gm__ bfloat16_t *y_ptr = reinterpret_cast<__gm__ bfloat16_t *>(args[8]);
+#else
     __gm__ const bfloat16_t *src_ptr = reinterpret_cast<__gm__ const bfloat16_t *>(args[1]);
 #ifdef MK_FUSE_MHC_POST
     __gm__ const bfloat16_t *x_ptr = reinterpret_cast<__gm__ const bfloat16_t *>(args[2]);
@@ -92,6 +107,7 @@ extern "C" __attribute__((noinline)) __aicore__ void MK_TWOSHOT_IMPL(
     __gm__ bfloat16_t *y_ptr = reinterpret_cast<__gm__ bfloat16_t *>(args[5]);
 #else
     __gm__ bfloat16_t *out_ptr = reinterpret_cast<__gm__ bfloat16_t *>(args[2]);
+#endif
 #endif
 
     const uint32_t bid = AscendC::GetBlockIdx();
@@ -147,9 +163,36 @@ extern "C" __attribute__((noinline)) __aicore__ void MK_TWOSHOT_IMPL(
 #ifdef MK_FUSE_MHC_POST
     MhcPostUb<kTileElems> mhc;
     mhc.Init(pipe, chunk);
+#ifdef MK_FUSE_MOE_FINALIZE
+    MoeFinalizeUb<kMoeFinalizeChunkTileElems, 2> moe;
+    moe.Init(pipe);
+#endif
 #endif
 
     // 1. Contiguous load of this core's full chunk and per-core monotonic epoch.
+#if defined(MK_FUSE_MHC_POST) && defined(MK_FUSE_MOE_FINALIZE)
+    AscendC::GlobalTensor<uint64_t> epoch_gm;
+    epoch_gm.SetGlobalBuffer(
+        reinterpret_cast<__gm__ uint64_t *>(peer_base[my_rank] + kEpochBaseOffset + bid * 64ULL), 8);
+    // 融合 MoE Finalize：优先发起元数据与 epoch 加载，随后按 1024 元素双缓冲交错搬运 shared + 8 路 routed 完成归约
+    LoadMoeFinalizeMetaMte2(inv_ptr, weights_ptr, row_start, n_rows, moe.inv, moe.weight);
+    AscendC::DataCopy(flag_ub, epoch_gm, 4);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(0);
+    const uint64_t epoch = flag_ub.GetValue(0) + 1ULL;
+    flag_ub.SetValue(0, epoch);
+    const uint32_t slot = static_cast<uint32_t>(epoch & 1ULL);
+    const uint32_t routes = (numel / kMhcHidden) * kMoeTopK;
+    uint32_t dst_rows[kMhcMaxRowsPerCore][kMoeTopK];
+    float moe_w[kMhcMaxRowsPerCore][kMoeTopK];
+    uint8_t valid_mask[kMhcMaxRowsPerCore];
+    UnpackMoeFinalizeMeta(n_rows, routes, moe.inv, moe.weight, dst_rows, moe_w, valid_mask);
+    static_assert(kTileElems >= kMoeFinalizeChunkTileElems,
+                  "TwoShot mhc.tile_f32 must hold one MoE finalize chunk tile");
+    RunMoeFinalizeChunk<kMoeFinalizeChunkTileElems>(
+        routed_ptr, shared_ptr, elem_off, chunk, row_start, dst_rows, moe_w, valid_mask,
+        src_lt, moe.routed, mhc.y_f32, mhc.tile_f32);
+#else
     AscendC::GlobalTensor<bfloat16_t> src_gm;
     src_gm.SetGlobalBuffer(const_cast<__gm__ bfloat16_t *>(src_ptr + elem_off), chunk);
     AscendC::DataCopy(src_lt, src_gm, chunk);
@@ -160,6 +203,7 @@ extern "C" __attribute__((noinline)) __aicore__ void MK_TWOSHOT_IMPL(
     AscendC::DataCopy(flag_ub, epoch_gm, 4);
     const uint64_t epoch = CommitEpoch(flag_ub);
     const uint32_t slot = static_cast<uint32_t>(epoch & 1ULL);
+#endif
 #ifdef MK_FUSE_MHC_POST
     float hr[kMhcMaxRowsPerCore][kMhcStreams][kMhcStreams];
     float hp[kMhcMaxRowsPerCore][kMhcStreams];
@@ -173,8 +217,13 @@ extern "C" __attribute__((noinline)) __aicore__ void MK_TWOSHOT_IMPL(
 
     AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(0);
     AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(0);
+#if defined(MK_FUSE_MHC_POST) && defined(MK_FUSE_MOE_FINALIZE)
+    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(0);
+    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(0);
+#else
     AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(0);
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(0);
+#endif
 
     // 2. Phase 1 (Direct-Push Scatter): push sub-slices to peers and raise Phase-1 flags ASAP.
     for (uint32_t step = 1; step < world; ++step) {
@@ -314,11 +363,7 @@ extern "C" __attribute__((noinline)) __aicore__ void MK_TWOSHOT_IMPL(
 
             const uint32_t s = iter & 1U;
             if (slot_busy[s]) {
-                if (s == 0U) {
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(2);
-                } else {
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(3);
-                }
+                WaitSlotFlag<AscendC::HardEvent::MTE3_V, 2>(s);
                 slot_busy[s] = false;
             }
 
@@ -328,29 +373,18 @@ extern "C" __attribute__((noinline)) __aicore__ void MK_TWOSHOT_IMPL(
                 chunk, static_cast<uint16_t>(seg / 64U),
                 MK_MHC_COEFF_ARGS(hp[ri], hr[ri]));
 
-            if (s == 0U) {
-                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(2);
-                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(2);
-            } else {
-                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(3);
-                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(3);
-            }
-
+            SetSlotFlag<AscendC::HardEvent::V_MTE3, 2>(s);
+            WaitSlotFlag<AscendC::HardEvent::V_MTE3, 2>(s);
             StoreMhcStreams<kRegTileElems>(y_ptr, row, col, seg, tile_s);
-            if (s == 0U) {
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(2);
-            } else {
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(3);
-            }
+            SetSlotFlag<AscendC::HardEvent::MTE3_V, 2>(s);
             slot_busy[s] = true;
             off += seg;
             ++iter;
         }
-        if (slot_busy[0]) {
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(2);
-        }
-        if (slot_busy[1]) {
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(3);
+        for (uint32_t s = 0U; s < 2U; ++s) {
+            if (slot_busy[s]) {
+                WaitSlotFlag<AscendC::HardEvent::MTE3_V, 2>(s);
+            }
         }
     } else {
         RunMhcPostEpilogue<kTileElems>(

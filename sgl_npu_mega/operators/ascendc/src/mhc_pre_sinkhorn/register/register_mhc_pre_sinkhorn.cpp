@@ -8,45 +8,8 @@ struct MhcSinkhornPreTiling {
     float rmsEps;
     uint32_t rows;
     uint32_t projBlocks;
-    uint32_t dualMx;
     uint32_t partWidth;
 };
-
-inline int64_t ValidateAndFillMhcPreTiling(
-    const OpTilingContext &ctx, MhcSinkhornPreTiling &data,
-    const char *opName, bool allowZeroRms, int64_t dualMx)
-{
-    const auto &in = ctx.inputs;
-    data.normEps = static_cast<float>(ctx.attrs.get<double>("norm_eps", 0.0));
-    data.hcEps = static_cast<float>(ctx.attrs.get<double>("hc_eps", 0.0));
-    data.rmsEps = static_cast<float>(ctx.attrs.get<double>("rms_eps", 0.0));
-    const int64_t blocks = ctx.attrs.get<int64_t>("blocks", 0);
-    const bool rmsOk = allowZeroRms
-        ? (data.rmsEps == 0.0f || (std::isnormal(data.rmsEps) && data.rmsEps > 0.0f))
-        : (std::isnormal(data.rmsEps) && data.rmsEps > 0.0f);
-    if (in.size() != 5 || in[0].shape.size() != 3 || in[1].shape.size() != 3 ||
-        in[2].shape.size() != 1 || in[3].shape.size() != 1 || in[4].shape.size() != 1 ||
-        in[0].dtype != DType::BF16 || in[1].dtype != DType::F32 || in[2].dtype != DType::F32 ||
-        in[3].dtype != DType::F32 || in[4].dtype != DType::BF16 ||
-        in[0].shape[1] != 4 || in[0].shape[2] != 4096 || in[1].shape[0] != in[0].shape[0] ||
-        (in[1].shape[1] != 16 && in[1].shape[1] != 32 && in[1].shape[1] != 64) ||
-        (in[1].shape[2] != 8 && in[1].shape[2] != 32) ||
-        in[2].shape[0] != 3 || in[3].shape[0] != 24 || in[4].shape[0] != 4096 ||
-        !std::isnormal(data.normEps) || data.normEps <= 0.0f ||
-        !std::isnormal(data.hcEps) || data.hcEps <= 0.0f || !rmsOk ||
-        (dualMx != 0 && dualMx != 1)) {
-        throw std::runtime_error(std::string(opName) + " invalid input shape, dtype, or params");
-    }
-    const int64_t rows = in[0].shape[0];
-    if (rows <= 0 || rows > 128 || blocks <= 0 || blocks > 64 || blocks > rows) {
-        throw std::runtime_error(std::string(opName) + " rows or blocks out of range");
-    }
-    data.rows = static_cast<uint32_t>(rows);
-    data.projBlocks = static_cast<uint32_t>(in[1].shape[1]);
-    data.dualMx = static_cast<uint32_t>(dualMx);
-    data.partWidth = static_cast<uint32_t>(in[1].shape[2]);
-    return blocks;
-}
 
 struct MhcPreProjTiling {
     uint32_t rows, blocks, phiStart, phiRows;
@@ -100,25 +63,32 @@ SchemaBuilder DefineMhcSinkhornRms()
 
 std::vector<TileSize> TileMhcSinkhornRms(const OpTilingContext &ctx, MhcSinkhornPreTiling &data)
 {
-    const int64_t blocks = ValidateAndFillMhcPreTiling(ctx, data, "mhc_sinkhorn_rms_norm", true, 0);
-    return {repeatedTile("out", {static_cast<int64_t>(data.rows), 4096}, blocks)};
-}
-
-SchemaBuilder DefineMhcSinkhornDualMx()
-{
-    auto op = schemaBuilder("mhc_sinkhorn_dual_mx")
-        .inputs("x", "partials", "alpha", "bias", "gamma")
-        .outputs("norm_bf16", "shared", "shared_scale", "routed", "routed_scale");
-    AddDualMxOutputs(op, dim("x", 0), CVal(4096),
-                     {{"x", 3}, {"partials", 3}, {"alpha", 1}, {"bias", 1}, {"gamma", 1}});
-    return op;
-}
-
-std::vector<TileSize> TileMhcSinkhornDualMx(const OpTilingContext &ctx, MhcSinkhornPreTiling &data)
-{
-    const int64_t blocks = ValidateAndFillMhcPreTiling(
-        ctx, data, "mhc_sinkhorn_dual_mx", false, ctx.attrs.get<int64_t>("dual_mx", 1));
-    return DualMxTiles(static_cast<int64_t>(data.rows), blocks, 4096);
+    const auto &in = ctx.inputs;
+    data.normEps = static_cast<float>(ctx.attrs.get<double>("norm_eps", 0.0));
+    data.hcEps = static_cast<float>(ctx.attrs.get<double>("hc_eps", 0.0));
+    data.rmsEps = static_cast<float>(ctx.attrs.get<double>("rms_eps", 0.0));
+    const int64_t blocks = ctx.attrs.get<int64_t>("blocks", 0);
+    const bool rmsOk = data.rmsEps == 0.0f || (std::isnormal(data.rmsEps) && data.rmsEps > 0.0f);
+    if (in.size() != 5 || in[0].shape.size() != 3 || in[1].shape.size() != 3 ||
+        in[2].shape.size() != 1 || in[3].shape.size() != 1 || in[4].shape.size() != 1 ||
+        in[0].dtype != DType::BF16 || in[1].dtype != DType::F32 || in[2].dtype != DType::F32 ||
+        in[3].dtype != DType::F32 || in[4].dtype != DType::BF16 ||
+        in[0].shape[1] != 4 || in[0].shape[2] != 4096 || in[1].shape[0] != in[0].shape[0] ||
+        (in[1].shape[1] != 16 && in[1].shape[1] != 32 && in[1].shape[1] != 64) ||
+        (in[1].shape[2] != 8 && in[1].shape[2] != 32) ||
+        in[2].shape[0] != 3 || in[3].shape[0] != 24 || in[4].shape[0] != 4096 ||
+        !std::isnormal(data.normEps) || data.normEps <= 0.0f ||
+        !std::isnormal(data.hcEps) || data.hcEps <= 0.0f || !rmsOk) {
+        throw std::runtime_error("mhc_sinkhorn_rms_norm invalid input shape, dtype, or params");
+    }
+    const int64_t rows = in[0].shape[0];
+    if (rows <= 0 || rows > 128 || blocks <= 0 || blocks > 64 || blocks > rows) {
+        throw std::runtime_error("mhc_sinkhorn_rms_norm rows or blocks out of range");
+    }
+    data.rows = static_cast<uint32_t>(rows);
+    data.projBlocks = static_cast<uint32_t>(in[1].shape[1]);
+    data.partWidth = static_cast<uint32_t>(in[1].shape[2]);
+    return {repeatedTile("out", {rows, 4096}, blocks)};
 }
 
 struct MhcPostSinkhornTiling {
@@ -167,7 +137,5 @@ MK_REGISTER_VEC_OP(mhc_pre_proj, mhc_pre_sinkhorn, 1,
                    MhcPreProjTiling, DefineMhcPreProj, TileMhcPreProj);
 MK_REGISTER_VEC_OP_SRC(mhc_sinkhorn_rms_norm, mhc_pre_sinkhorn, mhc_sinkhorn, 1,
                        MhcSinkhornPreTiling, DefineMhcSinkhornRms, TileMhcSinkhornRms);
-MK_REGISTER_VEC_OP_SRC(mhc_sinkhorn_dual_mx, mhc_pre_sinkhorn, mhc_sinkhorn, 5,
-                       MhcSinkhornPreTiling, DefineMhcSinkhornDualMx, TileMhcSinkhornDualMx);
 MK_REGISTER_VEC_OP_SRC(mhc_post_sinkhorn, mhc_pre_sinkhorn, mhc_sinkhorn, 2,
                        MhcPostSinkhornTiling, DefineMhcPostSinkhorn, TileMhcPostSinkhorn);

@@ -86,3 +86,14 @@ inline std::vector<TileSize> DualMxTiles(int64_t rows, int64_t blocks, int64_t w
                  {#op_name, #op_name,                                              \
                   "./operators/" #dir_name "/op_kernel/" #op_name ".cpp",          \
                   blade::TileOpTypeCube})
+
+#define MK_REGISTER_MIX_OP_SRC(op_name, dir_name, src_name, num_out, tiling_t, def_fn, tile_fn) \
+    MK_DECLARE_OP(op_name, num_out);                                              \
+    MK_DEFINE_OP(op_name, mk::operators::tiling_t,                                \
+                 mk::operators::def_fn, mk::operators::tile_fn,                   \
+                 {#op_name, #op_name,                                             \
+                  "./operators/" #dir_name "/op_kernel/" #src_name ".cpp",         \
+                  blade::TileOpTypeMix})
+
+#define MK_REGISTER_MIX_OP(op_name, dir_name, num_out, tiling_t, def_fn, tile_fn) \
+    MK_REGISTER_MIX_OP_SRC(op_name, dir_name, op_name, num_out, tiling_t, def_fn, tile_fn)

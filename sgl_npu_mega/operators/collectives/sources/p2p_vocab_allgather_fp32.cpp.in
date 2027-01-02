@@ -1,0 +1,302 @@
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+ * BladeRT is licensed under Mulan PSL v2.
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ *          http://license.coscl.org.cn/MulanPSL2
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+ * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+ * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
+ */
+
+// 单节点 64-AIV 纯 P2P 词表 AllGather + 行优先转置 + BF16->FP32 融合核。
+// 复用现有 6 MiB P2P OneShot 通道（2 MiB/槽 ping-pong + 64 核独立 epoch/flag 协议），零额外 HBM 显存、零 CCU 跨流开销。
+// 小负载（world * rows * cols * 2 <= 2 MiB，如 BS=1 MTP=5 rows=6）走 Direct-Push 隐藏跨卡抖动；
+// 中负载（rows * cols * 2 <= 2 MiB，如 BS=8 MTP=5 rows=48）自动走 Pull 错峰读，统一覆盖 BS=1..8 Verify。
+#include "p2p_channel_layout.h"
+
+namespace {
+using p2p_chan::kSlotStrideBytes;
+using p2p_chan::kFlagBaseOffset;
+using p2p_chan::kEpochBaseOffset;
+static constexpr uint32_t kRowTile         = 8U;
+
+// 从源矩阵 [rows, cols] BF16 的列切片 [c_start, c_start + my_cols) 读取 r_cnt 行至连续 UB。
+__aicore__ inline void LoadLocalCols2D(
+    AscendC::LocalTensor<bfloat16_t> dst_ub,
+    const __gm__ bfloat16_t *src_ptr,
+    uint32_t r0, uint32_t r_cnt, uint32_t cols, uint32_t c_start, uint32_t my_cols)
+{
+    const uint32_t stride_blk = (cols - my_cols) / 16U;
+    if (r_cnt > 1U && stride_blk <= 65535U) {
+        AscendC::GlobalTensor<bfloat16_t> src_gm;
+        src_gm.SetGlobalBuffer(
+            const_cast<__gm__ bfloat16_t *>(src_ptr + static_cast<uint64_t>(r0) * cols + c_start));
+        AscendC::DataCopy(
+            dst_ub, src_gm,
+            AscendC::DataCopyParams{
+                static_cast<uint16_t>(r_cnt),
+                static_cast<uint16_t>(my_cols / 16U),
+                static_cast<uint16_t>(stride_blk),
+                0U,
+            });
+    } else {
+        for (uint32_t ri = 0U; ri < r_cnt; ++ri) {
+            AscendC::GlobalTensor<bfloat16_t> row_gm;
+            row_gm.SetGlobalBuffer(
+                const_cast<__gm__ bfloat16_t *>(
+                    src_ptr + static_cast<uint64_t>(r0 + ri) * cols + c_start),
+                my_cols);
+            AscendC::DataCopy(dst_ub[ri * my_cols], row_gm, my_cols);
+        }
+    }
+}
+
+// 将连续 UB 中的 [r_cnt, my_cols] FP32 直接按行优先步长写出到 out[r, peer * cols + c_start]，零独立 Transpose 核。
+__aicore__ inline void StoreFullVocabF32(
+    __gm__ float *out_ptr,
+    AscendC::LocalTensor<float> src_ub,
+    uint32_t r0, uint32_t r_cnt, uint32_t world, uint32_t cols,
+    uint32_t peer, uint32_t c_start, uint32_t my_cols)
+{
+    const uint64_t full_cols = static_cast<uint64_t>(world) * cols;
+    const uint64_t col_off = static_cast<uint64_t>(peer) * cols + c_start;
+    const uint64_t dst_stride_blk = (full_cols - my_cols) / 8ULL;
+    if (r_cnt > 1U && dst_stride_blk <= 65535ULL) {
+        AscendC::GlobalTensor<float> dst_gm;
+        dst_gm.SetGlobalBuffer(out_ptr + static_cast<uint64_t>(r0) * full_cols + col_off);
+        AscendC::DataCopy(
+            dst_gm, src_ub,
+            AscendC::DataCopyParams{
+                static_cast<uint16_t>(r_cnt),
+                static_cast<uint16_t>(my_cols / 8U),
+                0U,
+                static_cast<uint16_t>(dst_stride_blk),
+            });
+    } else {
+        for (uint32_t ri = 0U; ri < r_cnt; ++ri) {
+            AscendC::GlobalTensor<float> dst_gm;
+            dst_gm.SetGlobalBuffer(
+                out_ptr + static_cast<uint64_t>(r0 + ri) * full_cols + col_off, my_cols);
+            AscendC::DataCopy(dst_gm, src_ub[ri * my_cols], my_cols);
+        }
+    }
+}
+}  // namespace
+
+extern "C" __attribute__((noinline)) __aicore__ void mk_p2p_vocab_allgather_fp32_impl(
+    __gm__ const uint64_t *args)
+{
+    const __gm__ uint64_t *meta = reinterpret_cast<const __gm__ uint64_t *>(args[0]);
+    const __gm__ bfloat16_t *src_ptr = reinterpret_cast<const __gm__ bfloat16_t *>(args[1]);
+    __gm__ float *out_ptr = reinterpret_cast<__gm__ float *>(args[2]);
+
+    const uint32_t bid = AscendC::GetBlockIdx();
+    const uint32_t my_rank = static_cast<uint32_t>(meta[8]);
+    const uint32_t numel   = static_cast<uint32_t>(meta[9]);
+    const uint32_t blocks  = static_cast<uint32_t>(meta[10]);
+    const uint32_t world   = static_cast<uint32_t>(meta[11]);
+    const uint32_t rows    = static_cast<uint32_t>(meta[12]);
+    const uint32_t cols    = static_cast<uint32_t>(meta[13]);
+
+    if (blocks == 0U || blocks > 64U || bid >= blocks || world < 2U || world > kP2pMaxWorld ||
+        my_rank >= world || rows == 0U || cols == 0U || (cols & 15U) != 0U ||
+        static_cast<uint64_t>(rows) * cols != numel) {
+        return;
+    }
+    const uint64_t row_bytes = static_cast<uint64_t>(cols) * sizeof(bfloat16_t);
+    const uint32_t max_chunk_rows = static_cast<uint32_t>(kSlotStrideBytes / row_bytes);
+    if (max_chunk_rows == 0U) {
+        return;
+    }
+    const uint32_t chunk_stride =
+        (rows <= max_chunk_rows)
+            ? rows
+            : ((max_chunk_rows >= kRowTile) ? ((max_chunk_rows / kRowTile) * kRowTile) : max_chunk_rows);
+
+    uint64_t peer_base[kP2pMaxWorld];
+    for (uint32_t r = 0U; r < world; ++r) {
+        peer_base[r] = meta[r];
+    }
+
+    // 16-元素（32B）对齐列切分到全部 blocks 核，保证任意 cols 下所有核均同步推进 epoch。
+    const uint32_t total_cv = cols / 16U;
+    const uint32_t base_cv = total_cv / blocks;
+    const uint32_t rem_cv = total_cv % blocks;
+    const uint32_t my_cv = base_cv + (bid < rem_cv ? 1U : 0U);
+    const uint32_t c_start = (bid * base_cv + (bid < rem_cv ? bid : rem_cv)) * 16U;
+    const uint32_t my_cols = my_cv * 16U;
+
+    const uint32_t tile_rows = rows < kRowTile ? rows : kRowTile;
+    const uint32_t tile_elems = my_cols > 0U ? (tile_rows * my_cols) : 16U;
+
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> flag_buf, poll_buf, bf16_buf, f32_buf;
+    pipe.InitBuffer(flag_buf, 64);
+    pipe.InitBuffer(poll_buf, kP2pMaxWorld * 64);
+    pipe.InitBuffer(bf16_buf, 2U * tile_elems * sizeof(bfloat16_t));
+    pipe.InitBuffer(f32_buf, 2U * tile_elems * sizeof(float));
+    AscendC::LocalTensor<uint64_t> flag_ub = flag_buf.Get<uint64_t>();
+    AscendC::LocalTensor<uint64_t> poll_ub = poll_buf.Get<uint64_t>();
+    AscendC::LocalTensor<bfloat16_t> bf16_lt = bf16_buf.Get<bfloat16_t>();
+    AscendC::LocalTensor<float> f32_lt = f32_buf.Get<float>();
+
+    AscendC::GlobalTensor<uint64_t> epoch_gm;
+    epoch_gm.SetGlobalBuffer(
+        reinterpret_cast<__gm__ uint64_t *>(peer_base[my_rank] + kEpochBaseOffset + bid * 64ULL), 8);
+    AscendC::DataCopy(flag_ub, epoch_gm, 4);
+    const bool single_tile = (rows <= kRowTile) && (chunk_stride == rows);
+    if (single_tile && my_cols > 0U) {
+        LoadLocalCols2D(bf16_lt, src_ptr, 0U, rows, cols, c_start, my_cols);
+    }
+    uint64_t epoch = 0ULL;
+
+    // 按行分块复用 2 MiB ping-pong 通道（BS=1..8 单轮；BS=16 rows=96 为 2×48 行两轮零额外 HBM）。
+    for (uint32_t r_base = 0U; r_base < rows; r_base += chunk_stride) {
+        const uint32_t c_rows = (rows - r_base < chunk_stride) ? (rows - r_base) : chunk_stride;
+        const uint64_t c_local_bytes = static_cast<uint64_t>(c_rows) * row_bytes;
+        // Direct-Push 跳过本地槽写回并依赖单 tile 路径在 RTT 期间直接输出本卡分片，仅允许单轮单 tile 启用。
+        const bool direct_push = single_tile && (static_cast<uint64_t>(world) * c_local_bytes <= kSlotStrideBytes);
+
+        if (r_base == 0U) {
+            epoch = CommitEpoch(flag_ub);
+        } else {
+            AscendC::PipeBarrier<PIPE_ALL>();
+            epoch += 1ULL;
+            flag_ub.SetValue(0, epoch);
+        }
+        const uint32_t slot = static_cast<uint32_t>(epoch & 1ULL);
+        const uint64_t slot_base = static_cast<uint64_t>(slot) * kSlotStrideBytes;
+        // 固定按 chunk_stride 计算各核列槽偏移，避免多轮尾块（c_rows < chunk_stride）在 ping-pong 复用中跨核覆写。
+        const uint64_t my_slot_off =
+            static_cast<uint64_t>(chunk_stride) * static_cast<uint64_t>(c_start) * sizeof(bfloat16_t);
+        const uint64_t flag_row_off = kFlagBaseOffset + ((slot * 64ULL + bid) * kP2pMaxWorld * 64ULL);
+
+        // 2. 发布本轮分片至对称通道（Direct-Push 写 7 个 peer；Pull 写本地对称槽）。
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(0);
+        if (my_cols > 0U) {
+            if (single_tile) {
+                const uint32_t count = c_rows * my_cols;
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(0);
+                if (direct_push) {
+                    const uint64_t push_off =
+                        slot_base + static_cast<uint64_t>(my_rank) * c_local_bytes + my_slot_off;
+                    for (uint32_t step = 1U; step < world; ++step) {
+                        const uint32_t dst = (my_rank + step) % world;
+                        AscendC::GlobalTensor<bfloat16_t> peer_gm;
+                        peer_gm.SetGlobalBuffer(
+                            reinterpret_cast<__gm__ bfloat16_t *>(peer_base[dst] + push_off), count);
+                        AscendC::DataCopy(peer_gm, bf16_lt, count);
+                    }
+                } else {
+                    AscendC::GlobalTensor<bfloat16_t> sym_gm;
+                    sym_gm.SetGlobalBuffer(
+                        reinterpret_cast<__gm__ bfloat16_t *>(peer_base[my_rank] + slot_base + my_slot_off), count);
+                    AscendC::DataCopy(sym_gm, bf16_lt, count);
+                }
+            } else {
+                for (uint32_t r0 = 0U; r0 < c_rows; r0 += kRowTile) {
+                    const uint32_t r_cnt = (c_rows - r0 < kRowTile) ? (c_rows - r0) : kRowTile;
+                    const uint32_t count = r_cnt * my_cols;
+                    const uint64_t r_off = static_cast<uint64_t>(r0) * my_cols * sizeof(bfloat16_t);
+                    LoadLocalCols2D(bf16_lt, src_ptr, r_base + r0, r_cnt, cols, c_start, my_cols);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(0);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(0);
+                    AscendC::GlobalTensor<bfloat16_t> sym_gm;
+                    sym_gm.SetGlobalBuffer(
+                        reinterpret_cast<__gm__ bfloat16_t *>(peer_base[my_rank] + slot_base + my_slot_off + r_off),
+                        count);
+                    AscendC::DataCopy(sym_gm, bf16_lt, count);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(0);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(0);
+                }
+            }
+        }
+        AscendC::PipeBarrier<PIPE_MTE3>();
+
+        // 3. 推送本核 flag 与本地 epoch 持久化。
+        PushPeerFlags(peer_base, world, my_rank, flag_row_off, flag_ub);
+        AscendC::DataCopy(epoch_gm, flag_ub, 4);
+
+        // 单批路径优化：在等待其他 7 卡 flag 的 RTT 空档期，直接将已驻留 UB 的本地 my_rank 数据 Cast 并写回输出。
+        if (single_tile && my_cols > 0U) {
+            const uint32_t count = c_rows * my_cols;
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(0);
+            AscendC::Cast(f32_lt, bf16_lt, AscendC::RoundMode::CAST_NONE, count);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(0);
+            StoreFullVocabF32(out_ptr, f32_lt, r_base, c_rows, world, cols, my_rank, c_start, my_cols);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(0);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(0);
+        }
+
+        // 4. 轮询等待所有 peer 的同核 flag 就绪。
+        PollPeerFlags<1>(peer_base[my_rank] + flag_row_off, world, my_rank, epoch, poll_ub);
+        if (my_cols == 0U) {
+            continue;
+        }
+
+        // 5. 双槽流水线：MTE2 错峰读取 peer 分片 || Vector BF16->FP32 Cast || MTE3 2D 行优先写回。
+        const uint32_t start_step = single_tile ? 1U : 0U;
+        const uint32_t n_peers = world - start_step;
+        for (uint32_t r0 = 0U; r0 < c_rows; r0 += kRowTile) {
+            const uint32_t r_cnt = (c_rows - r0 < kRowTile) ? (c_rows - r0) : kRowTile;
+            const uint32_t count = r_cnt * my_cols;
+            const uint64_t r_off = static_cast<uint64_t>(r0) * my_cols * sizeof(bfloat16_t);
+
+            // 预取前 2 个 peer 填满双槽。
+            for (uint32_t pre = 0U; pre < 2U && pre < n_peers; ++pre) {
+                const uint32_t peer = (my_rank + start_step + pre) % world;
+                const uint64_t addr = direct_push
+                    ? (peer_base[my_rank] + slot_base + static_cast<uint64_t>(peer) * c_local_bytes + my_slot_off + r_off)
+                    : (peer_base[peer] + slot_base + my_slot_off + r_off);
+                AscendC::GlobalTensor<bfloat16_t> peer_gm;
+                peer_gm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(addr), count);
+                AscendC::DataCopy(bf16_lt[pre * tile_elems], peer_gm, count);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(pre);
+            }
+
+            for (uint32_t i = 0U; i < n_peers; ++i) {
+                const uint32_t s = i & 1U;
+                const uint32_t peer = (my_rank + start_step + i) % world;
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(s);
+                if (i >= 2U) {
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(s);
+                }
+                AscendC::Cast(f32_lt[s * tile_elems], bf16_lt[s * tile_elems], AscendC::RoundMode::CAST_NONE, count);
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(s);
+                if (i + 2U < n_peers) {
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(s);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(s);
+                    const uint32_t next_peer = (my_rank + start_step + i + 2U) % world;
+                    const uint64_t next_addr = direct_push
+                        ? (peer_base[my_rank] + slot_base + static_cast<uint64_t>(next_peer) * c_local_bytes + my_slot_off + r_off)
+                        : (peer_base[next_peer] + slot_base + my_slot_off + r_off);
+                    AscendC::GlobalTensor<bfloat16_t> next_gm;
+                    next_gm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(next_addr), count);
+                    AscendC::DataCopy(bf16_lt[s * tile_elems], next_gm, count);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(s);
+                }
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(s);
+                StoreFullVocabF32(out_ptr, f32_lt[s * tile_elems], r_base + r0, r_cnt, world, cols, peer, c_start, my_cols);
+                if (i + 2U < n_peers) {
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(s);
+                }
+            }
+            if (r0 + kRowTile < c_rows) {
+                AscendC::PipeBarrier<PIPE_ALL>();
+            }
+        }
+    }
+
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
+}
+
+MK_DEFINE_AIV_ENTRY(mk_p2p_vocab_allgather_fp32, mk_p2p_vocab_allgather_fp32_impl);

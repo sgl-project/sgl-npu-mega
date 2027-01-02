@@ -10,6 +10,7 @@ struct AttentionLseMergeArgs {
     uint32_t heads;
     uint32_t dim;
     uint32_t parts;
+    uint32_t preloadWeights;
 };
 
 // Full-SIMD normalized LSE weights across parts (2..16):
@@ -35,6 +36,32 @@ __simd_vf__ inline void ComputeNormWeights(__ubuf__ float *mxDiffUb, __ubuf__ fl
     Reg::Div(inv, one, sw, m);
     Reg::Mul(w, w, inv, m);
     Reg::StoreAlign(wFlatUb, w, m);
+}
+
+// 固定分片全有效场景专用：预加载 Parts 个广播权重至寄存器，严格保持首乘 + (Parts-1) 次有序 FMA 的 0-ULP 舍入顺序。
+template <uint32_t Parts>
+__simd_vf__ inline void MergeFixed(__ubuf__ BF *partsUb, __ubuf__ float *weights, __ubuf__ BF *outUb)
+{
+    auto all = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
+    F w[Parts];
+#pragma unroll
+    for (uint32_t p = 0; p < Parts; ++p) {
+        Reg::LoadAlign<float, Reg::LoadDist::DIST_BRC_B32>(w[p], weights + p);
+    }
+    for (uint16_t v = 0; v < 8; ++v) {
+        const uint32_t off = v * 64;
+        F acc, x;
+        LoadBF(x, partsUb + off, all);
+        Reg::Mul(acc, x, w[0], all);
+#pragma unroll
+        for (uint32_t p = 1; p < Parts; ++p) {
+            LoadBF(x, partsUb + p * 512 + off, all);
+            Reg::Mula(acc, x, w[p], all);
+        }
+        B rounded;
+        Reg::Cast<BF, float, ToBF>(rounded, acc, all);
+        Reg::StoreAlign<BF, Reg::StoreDist::DIST_PACK_B32>(outUb + off, rounded, all);
+    }
 }
 
 // Full-SIMD FP32 online LSE merge of valid splits for one (row, head) (skips empty sm <= 0 splits, broadcasts directly from wFlatUb).
@@ -81,6 +108,7 @@ extern "C" __attribute__((noinline)) __aicore__ void attention_lse_merge_impl_v2
     const uint32_t heads = t->heads;
     const uint32_t dim = t->dim;
     const uint32_t parts = t->parts;
+    const bool preload = t->preloadWeights != 0U;
     if (rows == 0 || rows > 8 || heads == 0 || heads > 16 || dim != 512 || parts < 2 || parts > 16) {
         return;
     }
@@ -113,7 +141,6 @@ extern "C" __attribute__((noinline)) __aicore__ void attention_lse_merge_impl_v2
     DataCopyPad(maxUb, maxGm, DataCopyExtParams{1, static_cast<uint32_t>(statElems * sizeof(float)), 0, 0, 0}, padF);
     DataCopyPad(sumUb, sumGm, DataCopyExtParams{1, static_cast<uint32_t>(statElems * sizeof(float)), 0, 0, 0}, padF);
     SetFlag<HardEvent::MTE2_S>(EVENT_ID1);
-    WaitFlag<HardEvent::MTE2_S>(EVENT_ID1);
 
     auto *partPtr = reinterpret_cast<__ubuf__ BF *>(partUb.GetPhyAddr());
     auto *outPtr = reinterpret_cast<__ubuf__ BF *>(outUb.GetPhyAddr());
@@ -123,8 +150,6 @@ extern "C" __attribute__((noinline)) __aicore__ void attention_lse_merge_impl_v2
     auto *tmpPtr = reinterpret_cast<__ubuf__ float *>(tmpUb.GetPhyAddr());
 
     for (uint32_t task = lane; task < total; task += lanes) {
-        const uint32_t r = task / heads;
-        const uint32_t h = task % heads;
         if (task != lane) {
             // Cross-iteration UB reuse loop: wait for prior MTE3 read of outUb (and V read of partUb) before next MTE2/V,
             // and wait for prior PIPE_V read of mxDiffUb/smValidUb/wFlatUb before PIPE_S overwrites the next LSE scalar inputs.
@@ -135,16 +160,20 @@ extern "C" __attribute__((noinline)) __aicore__ void attention_lse_merge_impl_v2
             SetFlag<HardEvent::V_S>(EVENT_ID1);
             WaitFlag<HardEvent::V_S>(EVENT_ID1);
         }
-        for (uint32_t p = 0; p < parts; ++p) {
-            DataCopy(partUb[p * dim], partOutGm[((p * rows + r) * heads + h) * dim], dim);
-        }
+        // 各分片 (row, head) 间距恒定为 total * 512 BF16，单次跨步 DMA 载入全部分片并与统计等待重叠。
+        DataCopy(partUb, partOutGm[task * dim], DataCopyParams{
+            static_cast<uint16_t>(parts), static_cast<uint16_t>(512U / 16U),
+            static_cast<uint16_t>((total - 1U) * 512U / 16U), 0});
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
+        if (task == lane) {
+            WaitFlag<HardEvent::MTE2_S>(EVENT_ID1);
+        }
+        uint32_t validMask = 0u;
         float mxArr[16], smArr[16];
         float gMax = -1e30f;
-        uint32_t validMask = 0u;
         for (uint32_t p = 0; p < parts; ++p) {
-            const uint32_t sIdx = (p * rows + r) * heads + h;
+            const uint32_t sIdx = p * total + task;
             mxArr[p] = maxUb.GetValue(sIdx);
             smArr[p] = sumUb.GetValue(sIdx);
             if (smArr[p] > 0.0f) {
@@ -166,7 +195,13 @@ extern "C" __attribute__((noinline)) __aicore__ void attention_lse_merge_impl_v2
         }
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
-        WeightedMerge512(partPtr, wFlatPtr, outPtr, parts, validMask);
+        if (preload && parts == 5U && validMask == 31U) {
+            MergeFixed<5U>(partPtr, wFlatPtr, outPtr);
+        } else if (preload && parts == 8U && validMask == 255U) {
+            MergeFixed<8U>(partPtr, wFlatPtr, outPtr);
+        } else {
+            WeightedMerge512(partPtr, wFlatPtr, outPtr, parts, validMask);
+        }
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
         DataCopy(outGm[task * dim], outUb, dim);

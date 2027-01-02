@@ -1,9 +1,11 @@
 """Split-KV sparse attention input sharding and online LSE merge kernels (1..8 rows, 2..16 parts)."""
 
 import torch
-from bladert.graph.ops import AscendCOp, CaptureResult, KernelType, OpType, register
+from bladert.graph.ops import CaptureResult, KernelType, OpType, register
 
 from sgl_npu_mega.operators._device import available_vector_cores, is_contig_tensor as _is_contig
+
+from ._payload import CaptureOnlyAscendCOp
 
 
 def split_kv_chunk_size(sparse_size: int, parts: int) -> int:
@@ -25,7 +27,7 @@ def _valid_split_inputs(q, indices, pages, kv_lens, parts):
 
 
 @register("mk_ascendc", op_type=OpType.register("SPLIT_KV_PREPARE"), kernel_type=KernelType.AscendC_VEC)
-class SplitKvPrepare(AscendCOp):
+class SplitKvPrepare(CaptureOnlyAscendCOp):
     """Expand single-batch query, 64-element block-interleaved sparse indices, page table, and KV lengths into virtual multi-batch inputs."""
 
     kernel = "split_kv_prepare"
@@ -51,21 +53,18 @@ class SplitKvPrepare(AscendCOp):
             options={"attrs": {"parts": parts, "chunk": chunk, "blocks": blocks, "skip_meta": skip_meta}},
         )
 
-    def eager(self, *args, **kwargs):
-        raise NotImplementedError("split_kv_prepare is capture-only")
-
 
 @register("mk_ascendc", op_type=OpType.register("ATTENTION_LSE_MERGE"), kernel_type=KernelType.AscendC_VEC)
-class AttentionLseMerge(AscendCOp):
+class AttentionLseMerge(CaptureOnlyAscendCOp):
     """Online-merge partial attention outputs using [1, P*T, H] LSE statistics (strictly skipping empty parts with sm <= 0)."""
 
     kernel = "attention_lse_merge"
     schema = (
         "attention_lse_merge(Tensor partial_out, Tensor softmax_max, Tensor softmax_sum, "
-        "int rows, int parts, int blocks) -> Tensor"
+        "int rows, int parts, int blocks, int preload_weights=0) -> Tensor"
     )
 
-    def capture(self, partial_out, softmax_max, softmax_sum, rows, parts, blocks):
+    def capture(self, partial_out, softmax_max, softmax_sum, rows, parts, blocks, preload_weights=0):
         if not (_is_contig(partial_out, torch.bfloat16, ndim=3)
                 and _is_contig(softmax_max, torch.float32, ndim=3)
                 and _is_contig(softmax_sum, torch.float32, ndim=3)
@@ -78,14 +77,16 @@ class AttentionLseMerge(AscendCOp):
                 and tuple(softmax_sum.shape) == (1, virt_rows, heads)
                 and type(blocks) is int and 1 <= blocks <= min(64, rows * heads)):
             raise ValueError("attention_lse_merge geometry or block count out of range")
+        attrs = {"rows": rows, "parts": parts, "blocks": blocks}
+        if type(preload_weights) is not int or preload_weights not in (0, 1) or (preload_weights and parts not in (5, 8)):
+            raise ValueError("preload_weights requires a five- or eight-part merge")
+        if preload_weights:
+            attrs["preload_weights"] = 1
         out = torch.empty((rows, heads, dim), dtype=torch.bfloat16, device=partial_out.device)
         return CaptureResult(
             inputs=[partial_out, softmax_max, softmax_sum], outputs=[out],
-            options={"attrs": {"rows": rows, "parts": parts, "blocks": blocks}},
+            options={"attrs": attrs},
         )
-
-    def eager(self, *args, **kwargs):
-        raise NotImplementedError("attention_lse_merge is capture-only")
 
 
 def try_split_kv_prepare(capture, query, indices, pages, kv_lengths, *, parts: int, cached_meta=None):
@@ -113,6 +114,9 @@ def try_split_kv_prepare(capture, query, indices, pages, kv_lengths, *, parts: i
     return q_rep, idx_sp, pages_sp, kv_l_sp, merge_blocks
 
 
-def attention_lse_merge(partial_out, softmax_max, softmax_sum, *, rows: int, parts: int, blocks: int):
+def attention_lse_merge(partial_out, softmax_max, softmax_sum, *, rows: int, parts: int, blocks: int, preload_weights: bool = False):
     """Merge virtual split-KV attention partitions using online log-sum-exp reduction."""
-    return torch.ops.mk_ascendc.attention_lse_merge(partial_out, softmax_max, softmax_sum, rows, parts, blocks)
+    op = torch.ops.mk_ascendc.attention_lse_merge
+    if preload_weights and parts in (5, 8):
+        return op(partial_out, softmax_max, softmax_sum, rows, parts, blocks, 1)
+    return op(partial_out, softmax_max, softmax_sum, rows, parts, blocks)

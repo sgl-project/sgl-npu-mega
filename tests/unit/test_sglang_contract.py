@@ -285,39 +285,26 @@ class HostContractTests(unittest.TestCase):
             self.fail(reason)
         self.skipTest(reason)
 
-    def test_glm53_flash_host_verify_shard(self):
-        """Verify sharded Verify logits output matches the host SGLang logits ABI with an isolated wrapper shell."""
-        self.require_modules(("sglang.srt.speculative.sharded_verify",))
+    def test_glm53_flash_host_verify_output(self):
+        """Verify full FP32 Verify logits output matches the host SGLang logits ABI with an isolated wrapper shell."""
         import torch
-        from sglang.srt.speculative.sharded_verify import VocabShard
         from sgl_npu_mega.models.glm53_flash.glm53_flash_model import Glm53FlashMegaModel
-        from sgl_npu_mega.models.glm53_flash.glm53_flash_session import has_verify_vocab_shard
         from sgl_npu_mega.models.glm53_flash.glm53_flash_target_graph import publish_verify_output
 
-        shard = VocabShard(start=8, valid=8, vocab_size=16)
         weight = torch.arange(32, dtype=torch.bfloat16).reshape(8, 4)
         hidden = torch.arange(24, dtype=torch.bfloat16).reshape(6, 4)
         model = Glm53FlashMegaModel(
             layers=(), final_norm_weight=torch.ones(4), final_norm_eps=1e-5, final_norm_bias=None,
-            lm_head_weight=weight, tp_sum=None, tp_size=2, tp_group_name="tp", vocab_shard=shard,
-            valid_vocab_size=15,
+            lm_head_weight=weight, tp_sum=None, tp_size=1, tp_group_name=None, valid_vocab_size=8,
         )
-        out = model._lm_head(None, None, hidden, use_vocab_shard=True)
-        published = publish_verify_output(out)
+        out = model._lm_head(None, None, hidden)
+        self.assertIs(publish_verify_output(out), out)
+        self.assertIs(out.hidden_states, hidden)
+        self.assertTrue(torch.equal(out.next_token_logits, torch.nn.functional.linear(hidden, weight).float()))
+        published = publish_verify_output(out, copy_output=lambda _k, t: t.clone(), shape_key=1)
         self.assertIsNot(out, published)
-        self.assertTrue(has_verify_vocab_shard(published))
-        self.assertIs(published.hidden_states, hidden)
-        self.assertTrue(torch.equal(published.next_token_logits, torch.nn.functional.linear(hidden, weight)))
-        if hasattr(published, "next_token_logits_layout"):
-            layout = published.next_token_logits_layout
-            self.assertEqual((layout.kind, layout.group, layout.valid_vocab_size), ("vocab", "tp", 15))
-            self.assertIs(layout.vocab, shard)
-            published.next_token_logits_layout = None
-        else:
-            self.assertIs(published.next_token_logits_vocab_shard, shard)
-            published.next_token_logits_vocab_shard = None
-        self.assertFalse(has_verify_vocab_shard(published))
-        self.assertTrue(has_verify_vocab_shard(out))
+        self.assertIsNot(published.next_token_logits, out.next_token_logits)
+        self.assertTrue(torch.equal(published.next_token_logits, out.next_token_logits))
 
     def test_preparation_and_draft_protocol(self):
         from sgl_npu_mega.integration.binding import Binding

@@ -1,6 +1,6 @@
 # GLM-5.3-Flash NPU MegaKernel — Test Report
 
-- Date: 2026-12-30 (UTC)
+- Date: 2027-01-02 (UTC)
 - Hardware / stack: Ascend950DT x 8 (TP 8); SGLang with [NPU MegaKernel interface](https://github.com/sgl-project/sglang/pull/51708), `bladert 0.3.2.*`, `CANN 9.2.0`, `sgl-kernel-npu 2026.11.0.post4`
 - Model: GLM-5.3-Flash (`Glm5NextForConditionalGeneration` / `Glm5NextForConditionalGenerationNextN`, W8A8 MXFP8), KV cache `fp8_e4m3`, page size 512
 - Sampling / cache: greedy (`temperature=0`, `top_k=1`), prompt seed 42, Radix Cache enabled (`ENABLE_RADIX_CACHE=1`), shared-prefix prefill cache warm-up for 128K pure-decode perf
@@ -10,9 +10,9 @@
 
 | Check | Command | Result |
 | --- | --- | --- |
-| Wheel build, install and clean-environment validation | `bash scripts/build.sh` | pass (15 new / 17 total AscendC kernels, `enabled_kernels.txt` manifest and kernel payload verified) |
-| CPU unit gate | `python3 scripts/ci/unit_tests.py` | 251 passed, 447 subtests passed (26 unit test files, 0 failures) |
-| Host contract (strict) | `SGLANG_NPU_MEGA_HOST_CONTRACT=1 python3 -m pytest tests/unit/test_sglang_contract.py -q` | 13 passed in 10.74 s |
+| Wheel build, install and clean-environment validation | `bash scripts/build.sh` / `cmake --build` | pass (17 new / 19 total AscendC kernels, `enabled_kernels.txt` manifest and P2P `compiler_ub=0 / dynamic_ub=0` audit verified) |
+| CPU unit gate | `python3 scripts/ci/unit_tests.py` | 228 passed, 491 subtests passed (27 unit test files, 0 failures) |
+| Host contract (strict) | `SGLANG_NPU_MEGA_HOST_CONTRACT=1 python3 -m pytest tests/unit/test_sglang_contract.py -q` | 13 passed in 13.35 s |
 
 ## 2. GSM8K accuracy and decode speed
 
@@ -22,13 +22,13 @@ GSM8K 4-shot, greedy decoding (`temperature=0`, `top_k=1`, `seed=42`), Radix Cac
 
 | Dataset | BS | Accuracy `sglang_spec` | Accuracy `mega_spec_fused_draft` | Accept length `sglang_spec` | Accept length `mega_spec_fused_draft` | Steady TPOT ms `sglang_spec` | Steady TPOT ms `mega_spec_fused_draft` (Norm) | Steady TPOT Reduction (Accept-Len Norm) | Steady TPS `sglang_spec` | Steady TPS `mega_spec_fused_draft` (Norm) |
 | --- | ---: | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| GSM8K-200 | 1 | 99.00% (198/200) | 99.00% (198/200) | 4.48 | 4.48 | 4.39 | **2.13** | **-51.5% (2.06x)** | 227.8 | **469.2** |
-| GSM8K-200 | 4 | 99.00% (198/200) | 99.00% (198/200) | 4.48 | 4.48 | 5.49 | **3.32** | **-39.5% (1.65x)** | 182.2 | **301.0** |
-| GSM8K-200 | 8 | 99.00% (198/200) | 99.00% (198/200) | 4.50 | 4.49 | 6.31 | **4.22** | **-33.1% (1.49x)** | 158.5 | **236.8** |
-| GSM8K-200 | 16 | 99.00% (198/200) | 98.50% (197/200) | 4.49 | 4.47 | 7.87 | **5.46** | **-30.6% (1.44x)** | 127.0 | **183.1** |
+| GSM8K-200 | 1 | 99.00% (198/200) | 99.00% (198/200) | 4.48 | 4.48 | 4.39 | **1.75** | **-60.2% (2.51x)** | 227.8 | **572.8** |
+| GSM8K-200 | 4 | 99.00% (198/200) | 99.00% (198/200) | 4.48 | 4.44 | 5.49 | **3.11** | **-43.4% (1.77x)** | 182.2 | **321.7** |
+| GSM8K-200 | 8 | 99.00% (198/200) | 99.00% (198/200) | 4.50 | 4.44 | 6.31 | **3.78** | **-40.1% (1.67x)** | 158.5 | **264.5** |
+| GSM8K-200 | 16 | 99.00% (198/200) | 99.00% (198/200) | 4.49 | 4.48 | 7.87 | **5.17** | **-34.3% (1.52x)** | 127.0 | **193.5** |
 | GSM8K-1319 | 16 | 97.35% (1284/1319) | 97.27% (1283/1319) | 4.53 | 4.54 | 7.77 | **5.50** | **-29.2% (1.41x)** | 128.8 | **181.7** |
 
-Note: on `BS=1`, a second independent run on Node A confirmed `2.16 ms` (`462.5 tok/s`, `198/200`, `unparsed = 0`, 8/8 static graph hits). On the full GSM8K-1319 split (`BS=16`), paired accuracy is 1284/1319 vs 1283/1319 (McNemar `p = 1.000`, `unparsed = 0`).
+Note: `MTP 5` `GSM8K-200` `BS=1/4/8/16` rows reflect the latest PR head (`19` AscendC kernels, `unparsed = 0`, 8/8 static graph hits, zero fallback); raw `Steady TPOT` values are `1.745 ms` (`BS=1`, Node A cross-check `1.715 ms`), `3.134 ms` (`BS=4`), `3.829 ms` (`BS=8`), and `5.175 ms` (`BS=16`, Node A cross-check `5.101 ms`). The `GSM8K-1319`, `MTP 7`, `128K`, memory, and `models/glm52/` tables below are retained from the earlier baseline commit (`1dcc4fa7`, McNemar `p = 1.000` on GSM8K-1319).
 
 ### MTP 7 (GSM8K-200)
 

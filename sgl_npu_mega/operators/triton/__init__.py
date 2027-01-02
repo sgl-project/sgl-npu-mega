@@ -2,10 +2,10 @@
 
 from .metadata_refresh import (
     try_triton_stage_draft_fast,
-    try_triton_verify_prepare_fused,
+    try_triton_verify_dsa_prepare_fused,
 )
 
 __all__ = (
     "try_triton_stage_draft_fast",
-    "try_triton_verify_prepare_fused",
+    "try_triton_verify_dsa_prepare_fused",
 )

@@ -35,11 +35,19 @@ MK_TOP1_INLINE uint32_t Top1Rank(const uint16_t *scores)
 namespace {
 using namespace AscendC;
 
-// Dedicated 4096-byte channel: two 256B data slots, two 512B flag tables, and a separate cache line for epoch.
+// 专用 8192B 对称通道（Direct-Push 1-RTT 双槽严格 64B 缓存行隔离布局，总占用 8192B）：
+// - [0, 1024):    2 x 8 x 64B 对端 epoch 完成标志表；
+// - [1024, 1088): 64B 本地 epoch 计数器；
+// - [4096, 8192): 2 x 8 x 256B (4096B) Direct-Push 数据槽（每 rank 占 4 条完整 64B 缓存行，杜绝 8 卡并发写伪共享）。
 constexpr uint32_t kPacketWords = 80;
+constexpr uint64_t kPacketStrideBytes = 256ULL;
 constexpr uint32_t kIdOffset = 16;
-constexpr uint64_t kFlags = 512;
-constexpr uint64_t kEpoch = 1536;
+constexpr uint64_t kFlags = 0;
+constexpr uint64_t kEpoch = 1024;
+constexpr uint64_t kDataBase = 4096;
+constexpr uint64_t kDataSlotStride = 8ULL * kPacketStrideBytes;  // 2048 B
+static_assert(kPacketWords * 2ULL <= kPacketStrideBytes, "Top1 packet exceeds 256B slot");
+static_assert(kDataBase + 2ULL * kDataSlotStride == 8192ULL, "Top1 P2P channel budget");
 
 __aicore__ inline void SelectRows(LocalTensor<uint16_t> packets, LocalTensor<uint64_t> output, uint32_t rows)
 {
@@ -96,24 +104,33 @@ extern "C" __attribute__((noinline)) __aicore__ void mk_p2p_top1_allgather_selec
                 DataCopyPadExtParams<uint16_t>{true, 0, static_cast<uint8_t>(idWords - 4 * rows), 0});
     const uint64_t epoch = CommitEpoch(flag);
     const uint64_t slot = epoch & 1ULL;
-    const uint64_t offset = slot * 256ULL;
+    const uint64_t dataOffset = kDataBase + slot * kDataSlotStride;
     const uint64_t flagOffset = kFlags + slot * 512ULL;
     SetFlag<HardEvent::S_MTE3>(0);
     WaitFlag<HardEvent::S_MTE3>(0);
 
-    // Publish local data before signaling the other 7 ranks; next round waits for all peers so alternating slots never alias live reads.
-    GlobalTensor<uint16_t> local;
-    local.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t *>(peers[rank] + offset), words);
-    DataCopy(local, packets[base], words);
-    PipeBarrier<PIPE_MTE3>();
-    PushPeerFlags(peers, 8, rank, flagOffset, flag);
-    DataCopy(counter, flag, 4);
-    PollPeerFlags<1>(peers[rank] + flagOffset, 8, rank, epoch, poll);
+    // Direct-Push 1-RTT：直接将本卡 Top1 包推至其余 7 卡的 256B 独立缓存行数据槽，MTE3 栅栏保序后再推送完成标志。
+    const uint64_t myDataOff = dataOffset + static_cast<uint64_t>(rank) * kPacketStrideBytes;
     for (uint32_t r = 0; r < 8; ++r) {
         if (r != rank) {
             GlobalTensor<uint16_t> remote;
-            remote.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t *>(peers[r] + offset), words);
-            DataCopy(packets[r * kPacketWords], remote, words);
+            remote.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t *>(peers[r] + myDataOff), words);
+            DataCopy(remote, packets[base], words);
+        }
+    }
+    PipeBarrier<PIPE_MTE3>();
+    dsb(DSB_ALL);
+    PushPeerFlags(peers, 8, rank, flagOffset, flag);
+    DataCopy(counter, flag, 4);
+    PollPeerFlags<1>(peers[rank] + flagOffset, 8, rank, epoch, poll);
+    // 全部 7 个对端数据已直推落盘至本地通道，纯本地 HBM 读取零第二轮 RTT。
+    for (uint32_t r = 0; r < 8; ++r) {
+        if (r != rank) {
+            GlobalTensor<uint16_t> localPeer;
+            localPeer.SetGlobalBuffer(
+                reinterpret_cast<__gm__ uint16_t *>(peers[rank] + dataOffset + static_cast<uint64_t>(r) * kPacketStrideBytes),
+                words);
+            DataCopy(packets[r * kPacketWords], localPeer, words);
         }
     }
     SetFlag<HardEvent::MTE2_S>(0);
